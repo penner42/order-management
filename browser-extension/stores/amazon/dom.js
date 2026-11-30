@@ -842,7 +842,8 @@
       const productLinks = queryProductLinks(container)
       const link = productLinks[0] || queryFirst(container, sel.ITEM_TITLE)
       const href = link ? link.getAttribute('href') || '' : ''
-      const asin = extractAsinFromUrl(href)
+      const rowAsin = container.getAttribute('data-asin')
+      const asin = extractAsinFromUrl(href) || (/^[A-Z0-9]{10}$/i.test(rowAsin || '') ? rowAsin.toUpperCase() : null)
 
       let name = textOf(queryFirst(container, sel.ITEM_TITLE)) || textOf(link)
       if (!name || name.length < 3) {

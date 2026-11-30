@@ -59,6 +59,35 @@ test('Amazon expandable Item details tables expose UPCs without table IDs', () =
     <tr><th>ASIN</th><td>${asin}</td></tr></table>`, asin, 'amazon'), null)
 })
 
+test('Amazon recognizes ASIN-bound product URLs and equivalent UPC and GTIN values', () => {
+  const canonical = `<link rel=canonical href="https://www.amazon.com/Product/dp/${asin}">`
+  const details = `<table class="prodDetTable"><tr><th>UPC Code</th><td>${upc}</td></tr></table>`
+  const product = { '@type': ['Product'], url: `https://www.amazon.com/dp/${asin}`, gtin: '00' + upc }
+  const schema = `<script type="application/ld+json">${JSON.stringify(product)}</script>`
+  assert.equal(u.extract(canonical + details, asin, 'amazon'), upc)
+  assert.equal(u.extract(canonical + details + schema, asin, 'amazon'), upc)
+  assert.equal(u.extract(schema, asin, 'amazon'), '00' + upc)
+  assert.equal(u.extract(canonical + details, 'B999999999', 'amazon'), null)
+  const mismatched = `<input id="ASIN" value="B999999999">`
+  assert.equal(u.extract(mismatched + canonical + details + schema, asin, 'amazon'), null)
+  const parent = canonical.replace(asin, 'B999999999')
+  assert.equal(u.extract(parent + amazonPage(asin, upc), asin, 'amazon'), upc)
+})
+
+test('Amazon can recover a missing ASIN from a purchased product link', async () => {
+  const trusted = { productUrl: `/gp/aw/d/${asin.toLowerCase()}?ref=order` }
+  const untrusted = { productUrl: `https://example.com/dp/${asin}` }
+  const calls = []
+  await u.enrich([{ items: [trusted, untrusted] }], 'amazon', async id => {
+    calls.push(id)
+    return amazonPage(id, upc)
+  })
+  assert.deepEqual(calls, [asin])
+  assert.equal(trusted.externalSku, asin)
+  assert.equal(trusted.upc, upc)
+  assert.equal(untrusted.upc, undefined)
+})
+
 for (const store of ['amazon', 'walmart']) {
   test(`${store} lookup deduplicates products, preserves saved values and tolerates failures`, async () => {
     const sku = store === 'amazon' ? asin : '123'
