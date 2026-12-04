@@ -16,6 +16,8 @@ services:
       retries: 10
 
   backend:
+    # Reap orphaned Chromium and Firefox processes from Playwright.
+    init: true
     build:
       context: ./backend
       dockerfile: Dockerfile
