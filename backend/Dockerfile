@@ -31,30 +31,11 @@ COPY . .
 ENV PYTHONPATH=/app
 ENV PYTHONUNBUFFERED=1
 
-# Virtual display for headed Camoufox (store automation). Invoice PDFs stay headless Chromium.
-ENV DISPLAY=:99
 # Docker/LXC often block user namespaces required by Firefox sandboxes.
 ENV MOZ_DISABLE_CONTENT_SANDBOX=1
 ENV MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1
 ENV MOZ_ENABLE_WAYLAND=0
 
-# Entrypoint: Xvfb + migrations, then exec CMD (admin user is ensured on app startup)
-RUN set -e && \
-    printf '%s\n' \
-    '#!/bin/sh' \
-    'set -e' \
-    'if [ -z "$DISPLAY" ]; then export DISPLAY=:99; fi' \
-    'if command -v Xvfb >/dev/null 2>&1; then' \
-    '  if [ ! -e "/tmp/.X${DISPLAY#:}-lock" ]; then' \
-    '    echo "Starting Xvfb on $DISPLAY..."' \
-    '    Xvfb "$DISPLAY" -screen 0 1920x1080x24 -ac +extension GLX +render -noreset >/tmp/xvfb.log 2>&1 &' \
-    '    sleep 0.5' \
-    '  fi' \
-    'fi' \
-    'echo "Running migrations..."' \
-    'alembic upgrade head' \
-    'echo "Starting API..."' \
-    'exec "$@"' \
-    > /entrypoint.sh && chmod +x /entrypoint.sh
+COPY --chmod=755 entrypoint.sh /entrypoint.sh
 ENTRYPOINT ["/entrypoint.sh"]
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

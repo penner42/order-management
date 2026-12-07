@@ -47,7 +47,6 @@ services:
       MOZ_DISABLE_SOCKET_PROCESS_SANDBOX: "1"
       MOZ_ENABLE_WAYLAND: "0"
       APP_PUBLIC_BASE_URL: ${APP_PUBLIC_BASE_URL:-http://localhost:5173}
-      DISPLAY: ":99"
     shm_size: "2gb"
     volumes:
       - ./backend:/app
