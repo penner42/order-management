@@ -422,7 +422,7 @@ The app can run **Camoufox (anti-detect Firefox) on the API host** with one pers
 2. Add a browser profile in that area and choose **Walmart**, **Amazon**, or **Costco**.
 3. Click **Log in** and complete sign-in (including MFA) in the embedded live view, then **Done**.
 4. Click **Import now** and choose **Save for review** to capture orders for **Import Review**, or **Skip review** to import directly using the same behavior as automated imports.
-5. Configure full/unshipped check schedules in the same profile area. Store profiles check orders without a subaccount; subaccount profiles check only their own orders. **Log** stays in the main navigation.
+5. Configure full and delivery check schedules in the same profile area. Store profiles check orders without a subaccount; subaccount profiles check only their own orders. **Log** stays in the main navigation.
 
 Each profile can be moved to a store or account that has no profile, preserving its
 ID, cookies, and schedules. Deleting a profile or its owner stops active browser
@@ -617,9 +617,10 @@ intervals can occasionally coincide in later cycles; group jobs run serially.
 Next run times persist across restarts, and overdue jobs run once without replaying
 missed intervals. Manual actions leave the automatic schedule unchanged.
 
-Store browser profiles have independent **Full check** and **Check unshipped**
-toggles. Full checks run once daily; unshipped checks run every configured number
-of minutes (1–525600). Both check types are staggered across profiles, with their
+Store browser profiles have independent **Full check** and **Check pending deliveries**
+toggles. Full checks run once daily. Delivery checks run every configured number
+of minutes (1–525600) and revisit orders through shipment until the retailer confirms
+delivery for all outstanding items. Both check types are staggered across profiles, with their
 next run times persisted across restarts. Saving schedule changes rebuilds the
 stagger across store profiles. Busy profiles wait until ready; missed runs are
 skipped when a check starts, and failures wait until the next scheduled run.

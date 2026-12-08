@@ -1106,7 +1106,7 @@ export default function BrowserProfileControls({ storeId, accountId, profiles, s
                           }
                           className="rounded border-brand-300 dark:border-gray-600"
                         />
-                        <span>Check unshipped</span>
+                        <span>Check pending deliveries</span>
                       </label>
                       <label className="inline-flex items-center gap-1 text-xs text-ink-muted dark:text-gray-400">
                         Every (minutes)
@@ -1130,14 +1130,14 @@ export default function BrowserProfileControls({ storeId, accountId, profiles, s
                         disabled={busy}
                         className="rounded-md border border-brand-200 dark:border-gray-600 px-2 py-1 text-xs hover:bg-white dark:hover:bg-gray-800 disabled:opacity-50"
                       >
-                        Run unshipped check
+                        Run delivery check
                       </button>
                     </div>
                     <p className="text-[11px] text-ink-muted dark:text-gray-500">
                       Checks are automatically staggered across store profiles. Saving schedule changes rebuilds
-                      the next run times for all profiles. Full checks repeat daily; unshipped checks repeat at
-                      their selected interval. Scheduled runs and Run buttons apply updates directly. Import now lets you
-                      save orders for review or skip review and apply updates directly.
+                      the next run times for all profiles. Full checks repeat daily. Delivery checks revisit orders at the
+                      selected interval until the store confirms delivery. Scheduled runs and Run buttons apply updates
+                      directly. Import now lets you save orders for review or skip review and apply updates directly.
                     </p>
                   </div>
 

@@ -1,5 +1,5 @@
 """Order and order-payment junction models."""
-from sqlalchemy import Column, Integer, String, Text, ForeignKey, DateTime, Numeric, Index, JSON
+from sqlalchemy import Boolean, Column, Integer, String, Text, ForeignKey, DateTime, Numeric, Index, JSON
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from app.database import Base
@@ -31,6 +31,8 @@ class Order(Base):
     notes = Column(String(2000), nullable=True)
     invoice_pdf_path = Column(String(500), nullable=True)  # saved store invoice PDF (relative to invoice dir)
     imported_from_store = Column(String(50), nullable=True)
+    # NULL until a retailer capture supplies fulfillment evidence for this order.
+    store_fulfillment_complete = Column(Boolean, nullable=True)
     best_buy_order_url = Column(Text, nullable=True)
     best_buy_details = Column(JSON, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())

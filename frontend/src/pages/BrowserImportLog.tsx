@@ -86,7 +86,7 @@ function modeLabel(mode: string): string {
     case 'full':
       return 'Full check'
     case 'unshipped':
-      return 'Unshipped check'
+      return 'Delivery check'
     case 'single':
       return 'Single-order import'
     case 'tracking_submit':

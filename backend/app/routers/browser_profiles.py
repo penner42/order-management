@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
+from sqlalchemy import or_
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.auth import decode_token, get_current_user
@@ -41,6 +42,7 @@ from app.models import (
     User,
 )
 from app.utils.ignored_zip_codes import shipping_postal_code_from_payload
+from app.utils.store_delivery import store_status_is_delivered_sql
 from app.models.item import ItemStatus, RETURN_PROCESS_STATUSES
 from app.models.user import get_default_app_user_id
 from app.schemas.browser_profile import (
@@ -133,37 +135,21 @@ def _profile_read(profile: BrowserProfile) -> BrowserProfileRead:
     )
 
 
-def _unshipped_store_order_numbers(db: Session, store_account_id: int | None, store_id: int) -> list[str]:
-    """Store order numbers for this account that still need tracking.
-
-    An item counts as unshipped when it is not canceled, lost, shipped,
-    submitted, scanned, or in a return process, and has no linked shipment
-    with a non-empty tracking number. Amazon (and similar) imports often
-    create placeholder shipments before tracking exists; those orders must
-    still be included in the unshipped refresh. Shipped/submitted/scanned
-    items are excluded so re-import cannot rewrite lines past purchased.
-    Return-process items are excluded so return labels are not picked up as
-    outbound tracking.
-
-    Personal orders (ignored shipping zip) are excluded entirely.
-    """
+def _pending_delivery_store_order_numbers(db: Session, store_account_id: int | None, store_id: int) -> list[str]:
+    """Find orders with at least one item still awaiting store confirmation."""
     # Postgres requires ORDER BY cols to appear in the SELECT list when using DISTINCT.
     # Select (id, store_order_number), order by id, then dedupe numbers in Python.
-    has_real_tracking = (
+    has_delivered_shipment = (
         db.query(ShipmentItem.id)
         .join(Shipment, Shipment.id == ShipmentItem.shipment_id)
         .filter(ShipmentItem.item_id == Item.id)
-        .filter(Shipment.tracking_number.isnot(None))
-        .filter(Shipment.tracking_number != "")
+        .filter(store_status_is_delivered_sql(Shipment.status))
         .correlate(Item)
         .exists()
     )
     skip_statuses = (
         ItemStatus.CANCELED,
         ItemStatus.LOST_PACKAGE,
-        ItemStatus.SHIPPED,
-        ItemStatus.SUBMITTED,
-        ItemStatus.SCANNED,
         *RETURN_PROCESS_STATUSES,
     )
     rows = (
@@ -174,7 +160,9 @@ def _unshipped_store_order_numbers(db: Session, store_account_id: int | None, st
         .filter(Order.store_order_number != "")
         .filter(Order.status != "personal")
         .filter(Item.status.notin_(skip_statuses))
-        .filter(~has_real_tracking)
+        .filter(Order.store_fulfillment_complete.is_not(True))
+        # Older orders use their stored package statuses until the next capture.
+        .filter(or_(Order.store_fulfillment_complete.is_(False), ~has_delivered_shipment))
         .order_by(Order.id.desc())
         .distinct()
         .all()
@@ -1181,7 +1169,7 @@ async def _run_import_job(
     order_number: str | None = None,
 ) -> None:
     label = retailer.capitalize()
-    mode_label = {"full": "full check", "unshipped": "unshipped check", "single": "single-order import"}[mode]
+    mode_label = {"full": "full check", "unshipped": "delivery check", "single": "single-order import"}[mode]
     update_job(job_id, status="running", message=f"Starting {label} {mode_label}…")
 
     def on_progress(data: dict) -> None:
@@ -1222,7 +1210,7 @@ async def _run_import_job(
         try:
             order_ids = [order_number] if order_number is not None else None
             if mode == "unshipped":
-                order_ids = _unshipped_store_order_numbers(db, store_account_id, store_id)
+                order_ids = _pending_delivery_store_order_numbers(db, store_account_id, store_id)
                 if not order_ids:
                     now = datetime.now(timezone.utc)
                     _set_profile_status(
@@ -1235,10 +1223,10 @@ async def _run_import_job(
                     update_job(
                         job_id,
                         status="succeeded",
-                        message="No unshipped orders to refresh.",
+                        message="No orders awaiting delivery confirmation.",
                         order_count=0,
                     )
-                    log_finished("No unshipped orders to refresh.")
+                    log_finished("No orders awaiting delivery confirmation.")
                     finished_ok = True
                     return
 
@@ -1490,7 +1478,7 @@ async def _run_import_job(
                     zero_msg = (
                         "Finished: no orders captured."
                         if mode == "full"
-                        else "Finished: no orders captured for unshipped check."
+                        else "Finished: no orders captured for delivery check."
                     )
                     if errors:
                         zero_msg = zero_msg.rstrip(".") + f" ({len(errors)} failed)."
@@ -1569,7 +1557,7 @@ async def _run_import_job(
                     zero_msg = (
                         "Finished: no orders captured."
                         if mode == "full"
-                        else "Finished: no orders captured for unshipped check."
+                        else "Finished: no orders captured for delivery check."
                     )
                     if errors:
                         zero_msg = zero_msg.rstrip(".") + f" ({len(errors)} failed)."

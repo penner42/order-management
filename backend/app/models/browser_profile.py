@@ -50,7 +50,7 @@ class BrowserProfile(Base):
     full_check_last_run_at = Column(DateTime(timezone=True), nullable=True)
     full_check_next_run_at = Column(DateTime(timezone=True), nullable=True)
 
-    # Unshipped check: re-fetch detail for all account orders with unshipped items.
+    # Delivery check: re-fetch detail for orders awaiting retailer confirmation.
     unshipped_check_enabled = Column(Boolean, nullable=False, default=False, server_default="false")
     unshipped_check_cron = Column(String(64), nullable=False, default="0 */6 * * *", server_default="0 */6 * * *")
     unshipped_check_last_run_at = Column(DateTime(timezone=True), nullable=True)

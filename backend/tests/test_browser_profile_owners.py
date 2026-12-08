@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from app.database import Base
-from app.models import BrowserProfile, BrowserImportLog, Store, StoreAccount, User, Order, Item
+from app.models import BrowserProfile, BrowserImportLog, Store, StoreAccount, User, Order, Item, Shipment, ShipmentItem
 from app.models.item import ItemStatus
 from app.routers import browser_profiles as profiles
 from app.routers.stores import delete_store, delete_store_account
@@ -148,7 +148,7 @@ class BrowserProfileOwnerTests(unittest.TestCase):
             close.assert_not_awaited()
             paths.assert_not_called()
 
-    def test_unshipped_checks_only_the_exact_owner(self):
+    def test_delivery_checks_only_the_exact_owner(self):
         for store_id, account_id, number in [(self.store.id, None, 'direct'),
                 (self.store.id, self.account.id, 'account'), (self.other.id, None, 'other')]:
             order = Order(store_id=store_id, store_account_id=account_id, store_order_number=number, status='imported')
@@ -156,8 +156,69 @@ class BrowserProfileOwnerTests(unittest.TestCase):
             self.db.flush()
             self.db.add(Item(order_id=order.id, description='Item', status=ItemStatus.PURCHASED, quantity=1, price_sold=0))
         self.db.commit()
-        self.assertEqual(profiles._unshipped_store_order_numbers(self.db, None, self.store.id), ['direct'])
-        self.assertEqual(profiles._unshipped_store_order_numbers(self.db, self.account.id, self.store.id), ['account'])
+        self.assertEqual(profiles._pending_delivery_store_order_numbers(self.db, None, self.store.id), ['direct'])
+        self.assertEqual(profiles._pending_delivery_store_order_numbers(self.db, self.account.id, self.store.id), ['account'])
+
+    def test_delivery_checks_legacy_order_until_all_packages_are_delivered(self):
+        order = Order(store_id=self.store.id, store_order_number='split-order')
+        self.db.add(order)
+        self.db.flush()
+        for workflow, status, tracking in (
+            (ItemStatus.SCANNED, 'Delivered November 10', 'TRACK-1'),
+            (ItemStatus.SUBMITTED, 'To be delivered by Tuesday', 'TRACK-2'),
+            (ItemStatus.RETURN_STARTED, 'In transit', 'RETURN-1'),
+        ):
+            item = Item(order_id=order.id, status=workflow)
+            shipment = Shipment(status=status, tracking_number=tracking, delivered_at=datetime.now(timezone.utc))
+            self.db.add_all([item, shipment])
+            self.db.flush()
+            self.db.add(ShipmentItem(item_id=item.id, shipment_id=shipment.id))
+        self.db.commit()
+        self.assertEqual(profiles._pending_delivery_store_order_numbers(self.db, None, self.store.id), ['split-order'])
+        self.db.query(Shipment).filter_by(tracking_number='TRACK-2').one().status = 'Delivered to reception'
+        self.db.commit()
+        self.assertEqual(profiles._pending_delivery_store_order_numbers(self.db, None, self.store.id), [])
+
+    def test_scheduled_delivery_checks_complete_a_locked_order_when_tracking_disappears(self):
+        store_id = self.store.id
+        profile_id = self.create(store_id=store_id).id
+        payload = StoreOrderImportPayload(
+            store='walmart', externalOrder={'id': 'tracked-order'},
+            items=[{'name': 'Product', 'quantities': {'ordered': 2}, 'shipments': [
+                {'shipmentId': 'first', 'quantity': 1}, {'shipmentId': 'second', 'quantity': 1},
+            ]}],
+            shipments=[
+                {'shipmentId': 'first', 'trackingNumber': 'TRACK-1', 'status': {'rawStatusType': 'DELIVERED'}},
+                {'shipmentId': 'second', 'trackingNumber': 'TRACK-2', 'status': {'rawStatusType': 'SHIPPED'}},
+            ],
+        )
+        order_id = apply_store_order_payload(self.db, payload, self.user, store_id=store_id)
+        order = self.db.get(Order, order_id)
+        for item in order.items:
+            item.status = ItemStatus.SUBMITTED
+        self.db.commit()
+        async def capture(_profile_id, *, on_order, **_kwargs):
+            raw = payload.model_dump()
+            on_order(raw)
+            return [raw]
+
+        with (
+            patch.object(profiles, 'SessionLocal', side_effect=sessionmaker(bind=self.engine)),
+            patch.object(profiles, 'run_walmart_import', side_effect=capture) as retailer,
+            patch.object(profiles.session_manager, 'close_session', new_callable=AsyncMock),
+        ):
+            for retailer_status in ('SHIPPED', 'DELIVERED', 'DELIVERED'):
+                payload.shipments[1]['status'] = {'rawStatusType': retailer_status}
+                if retailer_status == 'DELIVERED':
+                    payload.shipments[1]['trackingNumber'] = None
+                job = create_job(profile_id, 'import')
+                asyncio.run(profiles._run_import_job(job.id, profile_id, 'walmart', mode='unshipped',
+                    max_pages=3, auto_apply=True, scheduled=True, store_id=store_id, store_account_id=None))
+                self.assertEqual(get_job(job.id).status, 'succeeded')
+
+        self.assertEqual([call.kwargs['order_ids'] for call in retailer.await_args_list], [['tracked-order']] * 2)
+        self.db.expire_all()
+        self.assertEqual([item.status for item in self.db.get(Order, order_id).items], [ItemStatus.SUBMITTED] * 2)
 
     def test_import_uses_explicit_store_and_preserves_existing_owner(self):
         payload = StoreOrderImportPayload(store='walmart', externalOrder={'id': 'ownership-test'}, items=[])

@@ -63,6 +63,7 @@ from app.utils.costco_software import (
 )
 from app.bfmr_orders import capture_import_metadata, enqueue_order, import_identity, matching_import_upc
 from app.utils.costco_import import deduplicate_costco_items
+from app.utils.store_delivery import store_status_is_delivered
 
 router = APIRouter(prefix="/integrations/stores", tags=["integrations"])
 
@@ -616,6 +617,45 @@ def _incoming_item_is_canceled(item_data: dict[str, Any]) -> bool:
     elif _status_text_indicates_canceled(status):
         return True
     return False
+
+
+def _store_fulfillment_complete(normalized: dict[str, Any]) -> bool | None:
+    """Check fulfillment coverage using the retailer's lines and package statuses."""
+    items = normalized.get("items") or []
+    if not items:
+        return None
+
+    retailer = str(normalized.get("store") or "").strip().lower()
+    shipments = normalized.get("shipments") or []
+    complete_shipments = set()
+    for shipment in shipments:
+        status_info = shipment.get("status") or {}
+        if retailer == "amazon" and len(shipments) > 1 and not status_info.get("normalizedStatus"):
+            # Amazon can copy the order header (the first package's status)
+            # into rawStatusType when another package has no status of its own.
+            status_info = {"message": status_info.get("message")}
+        status = _incoming_shipment_status(status_info, is_walmart=retailer == "walmart")
+        shipment_id = shipment.get("shipmentId")
+        if shipment_id and (store_status_is_delivered(status) or _status_text_indicates_canceled(status)):
+            complete_shipments.add(shipment_id)
+
+    for item in items:
+        if _incoming_item_is_canceled(item):
+            continue
+        parts = item.get("shipments") or []
+        if not parts:
+            if not store_status_is_delivered(_coerce_status_text(item.get("status"))):
+                return False
+            continue
+        if any(part.get("shipmentId") not in complete_shipments for part in parts):
+            return False
+        ordered = (item.get("quantities") or {}).get("ordered") or 1
+        try:
+            if sum(int(part.get("quantity") or 1) for part in parts) < int(ordered):
+                return False
+        except (TypeError, ValueError, OverflowError):
+            return False
+    return True
 
 
 def _normalized_order_is_canceled(normalized: dict[str, Any]) -> bool:
@@ -2476,6 +2516,10 @@ def apply_store_order_payload(
             order.order_discount = float(incoming_discount)
 
     _mark_personal_if_ignored_zip(db, order, payload)
+
+    fulfillment_complete = _store_fulfillment_complete(normalized)
+    if fulfillment_complete is not None:
+        order.store_fulfillment_complete = fulfillment_complete
 
     _apply_items_and_shipments(
         db,

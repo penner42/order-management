@@ -47,7 +47,7 @@ test('store checks have separate toggles, daily full checks and staggered minute
   const panel = app.getByRole('region', { name: `${data.name('store-schedules')} store browser profile`, exact: true })
   await expect(panel.getByText('Once daily', { exact: true })).toBeVisible()
   await panel.getByRole('checkbox', { name: 'Full check', exact: true }).check()
-  await panel.getByRole('checkbox', { name: 'Check unshipped', exact: true }).check()
+  await panel.getByRole('checkbox', { name: 'Check pending deliveries', exact: true }).check()
   await panel.getByLabel('Every (minutes)', { exact: true }).fill('15')
   await panel.getByRole('button', { name: 'Save schedule', exact: true }).click()
   await expect(panel.getByRole('button', { name: 'Save schedule', exact: true })).toBeDisabled()
@@ -65,7 +65,7 @@ test('store checks have separate toggles, daily full checks and staggered minute
     full_check_enabled: false, full_check_next_run_at: null, unshipped_check_enabled: true,
   })
   await panel.getByRole('checkbox', { name: 'Full check', exact: true }).check()
-  await panel.getByRole('checkbox', { name: 'Check unshipped', exact: true }).uncheck()
+  await panel.getByRole('checkbox', { name: 'Check pending deliveries', exact: true }).uncheck()
   await panel.getByRole('button', { name: 'Save schedule', exact: true }).click()
   await expect(panel.getByRole('button', { name: 'Save schedule', exact: true })).toBeDisabled()
   expect(await data.get<BrowserProfile>(`/browser-profiles/${profile.id}`)).toMatchObject({
