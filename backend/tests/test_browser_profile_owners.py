@@ -3,6 +3,7 @@ import asyncio
 import unittest
 from datetime import datetime, timezone
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from fastapi import HTTPException
@@ -19,6 +20,7 @@ from app.routers.stores import delete_store, delete_store_account
 from app.routers.store_imports import apply_store_order_payload, get_bulk_import_session, _bulk_sessions, _bulk_session_owners
 from app.browser_automation.common import post_bulk_session
 from app.browser_automation.jobs import create_job, get_job
+from app.browser_automation.schedules import list_due_profile_jobs
 from app.schemas.browser_profile import BrowserProfileCreate, BrowserProfileScheduleUpdate, SingleOrderImportRequest
 from app.schemas.store_import import StoreOrderImportPayload
 
@@ -147,6 +149,47 @@ class BrowserProfileOwnerTests(unittest.TestCase):
             self.assertEqual(error.exception.status_code, 409)
             close.assert_not_awaited()
             paths.assert_not_called()
+
+    def test_login_recheck_retries_the_saved_session_and_restores_the_schedule(self):
+        profile_id = self.create(store_account_id=self.account.id).id
+        fresh_id = self.create(store_id=self.store.id).id
+        busy_id = self.create(store_id=self.other.id).id
+        profile = self.db.get(BrowserProfile, profile_id)
+        profile.status = 'login_required'
+        profile.last_error = 'Sign-in required'
+        profile.full_check_enabled = True
+        profile.full_check_next_run_at = datetime(2026, 1, 1)
+        self.db.get(BrowserProfile, busy_id).status = 'login_in_progress'
+        self.db.commit()
+        before = profiles.get_browser_profile(profile_id, db=self.db, _=self.user)
+        session = SimpleNamespace(page=object())
+
+        with (
+            TemporaryDirectory() as root,
+            patch.object(profiles.settings, 'scheduled_jobs_enabled', True),
+            patch.object(profiles.settings, 'browser_profiles_dir', root),
+            patch.object(profiles, 'SessionLocal', sessionmaker(bind=self.engine)),
+            patch.object(profiles.session_manager, 'ensure_session', new_callable=AsyncMock, return_value=session) as launch,
+            patch.object(profiles.session_manager, 'close_session', new_callable=AsyncMock) as close,
+            patch.object(profiles, 'retailer_session_logged_in', new_callable=AsyncMock,
+                         side_effect=[False, TimeoutError(), True]) as verify,
+        ):
+            profiles.profile_user_data_dir(profile_id)
+            profiles.profile_user_data_dir(busy_id)
+            for expected_status in ('login_required', 'login_required', 'ready', 'ready'):
+                asyncio.run(profiles.recheck_store_logins())
+                self.db.expire_all()
+                after = profiles.get_browser_profile(profile_id, db=self.db, _=self.user)
+                self.assertEqual(after.status, expected_status)
+                self.assertEqual(after.last_error, 'Sign-in required' if expected_status == 'login_required' else None)
+                fields = {'status', 'last_error', 'updated_at'}
+                self.assertEqual(after.model_dump(exclude=fields), before.model_dump(exclude=fields))
+                expected_jobs = [(profile_id, 'full', before.full_check_max_pages)] if expected_status == 'ready' else []
+                self.assertEqual(list_due_profile_jobs(self.db), expected_jobs)
+            self.assertFalse(profiles.profile_user_data_dir(fresh_id, create=False).exists())
+            self.assertEqual([call.args for call in launch.await_args_list], [(profile_id,)] * 3)
+            self.assertEqual([call.args for call in close.await_args_list], [(profile_id,)] * 3)
+            self.assertEqual([call.args for call in verify.await_args_list], [(session.page, 'walmart')] * 3)
 
     def test_delivery_checks_only_the_exact_owner(self):
         for store_id, account_id, number in [(self.store.id, None, 'direct'),

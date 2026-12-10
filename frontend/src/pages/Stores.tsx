@@ -81,8 +81,7 @@ export default function Stores({ onBrowserStatusChange }: { onBrowserStatusChang
   }, [])
 
   useEffect(() => {
-    if (expandedStoreId == null) return
-    const interval = window.setInterval(loadProfiles, 5000)
+    const interval = window.setInterval(loadProfiles, expandedStoreId == null ? 60_000 : 5000)
     return () => window.clearInterval(interval)
   }, [expandedStoreId, loadProfiles])
 

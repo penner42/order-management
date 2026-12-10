@@ -220,6 +220,7 @@ class SessionManager:
         start_url: str | None = None,
         warm_url: str | None = None,
         retailer: str | None = None,
+        wait_for_capacity: bool = True,
     ) -> LiveSession:
         async with self._global_lock:
             existing = self._sessions.get(profile_id)
@@ -234,6 +235,8 @@ class SessionManager:
         # Capacity can only be released by close_session(), which also needs
         # _global_lock to remove the session. Never wait for a permit while
         # holding that lock.
+        if not wait_for_capacity and self._slot.locked():
+            raise TimeoutError("All browser slots are in use.")
         await self.acquire_slot()
         slot_transferred = False
         try:
@@ -835,19 +838,20 @@ def looks_like_amazon_signin(url: str) -> bool:
 
 
 async def amazon_session_logged_in(page: Page) -> bool:
-    url = page.url or ""
-    if looks_like_amazon_signin(url):
-        return False
     try:
-        handle = await page.query_selector("#nav-link-accountList, #nav-orders, .nav-action-signin-label")
-        if handle:
-            text = (await handle.inner_text()) or ""
-            if "sign in" in text.lower():
-                return False
-        if "/your-orders" in url or "order-history" in url:
-            return not looks_like_amazon_signin(url)
-        await page.goto(AMAZON_ORDERS_URL, wait_until="domcontentloaded", timeout=45_000)
-        return not looks_like_amazon_signin(page.url)
+        response = await page.goto(AMAZON_ORDERS_URL, wait_until="domcontentloaded", timeout=45_000)
+        location = urlsplit(page.url)
+        orders_paths = ("/your-orders", "/your-orders/orders", "/gp/your-account/order-history")
+        if (
+            response is None or not response.ok
+            or location.hostname != "www.amazon.com"
+            or location.path.rstrip("/") not in orders_paths
+        ):
+            return False
+        handle = await page.query_selector(
+            "#nav-link-accountList, #nav-orders, .nav-action-signin-label"
+        )
+        return handle is None or "sign in" not in (await handle.inner_text()).lower()
     except Exception:
         return False
 
@@ -866,18 +870,16 @@ async def walmart_session_logged_in(page: Page) -> bool:
     history has no /orders/ detail links — so DOM heuristics false-negative easily.
     """
     try:
-        await page.goto(WALMART_ORDERS_URL, wait_until="domcontentloaded", timeout=45_000)
+        response = await page.goto(WALMART_ORDERS_URL, wait_until="domcontentloaded", timeout=45_000)
+        if response is None or not response.ok:
+            return False
         # SPA may client-redirect to login after first paint.
         for _ in range(10):
             if looks_like_walmart_signin(page.url or ""):
                 return False
-            if "/orders" in (page.url or "").lower():
-                return True
             await asyncio.sleep(0.4)
-        url = (page.url or "").lower()
-        if looks_like_walmart_signin(url):
-            return False
-        return "/orders" in url
+        location = urlsplit(page.url)
+        return location.hostname == "www.walmart.com" and location.path.rstrip("/") == "/orders"
     except Exception:
         return False
 

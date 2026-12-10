@@ -11,7 +11,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
 from sqlalchemy import or_
-from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy.orm import Query as ORMQuery, Session, joinedload, selectinload
 
 from app.auth import decode_token, get_current_user
 from app.browser_automation.amazon_import import run_amazon_import
@@ -19,7 +19,12 @@ from app.browser_automation.common import LoginRequiredError, post_bulk_session
 from app.browser_automation.costco_import import run_costco_import
 from app.browser_automation.jobs import create_job, get_job, update_job, latest_profile_job
 from sqlalchemy.exc import IntegrityError
-from app.browser_automation.paths import all_profile_data_dirs, clear_profile_browser_locks
+from app.browser_automation.paths import (
+    all_profile_data_dirs,
+    browser_engine_for_retailer,
+    clear_profile_browser_locks,
+    profile_user_data_dir,
+)
 from app.browser_automation.session_manager import (
     CostcoSessionWarmupError,
     login_home_url_for_retailer,
@@ -69,7 +74,14 @@ SUPPORTED_RETAILERS = {"amazon", "walmart", "costco"}
 
 
 _import_tasks: dict[int, asyncio.Task] = {}
+_login_recheck_tasks: dict[int, asyncio.Task] = {}
 _closing_profiles_for_reset: set[int] = set()
+LOGIN_RECHECK_STATUSES = ("login_required", "logged_out")
+
+
+def _require_no_login_recheck(profile_id: int) -> None:
+    if profile_id in _login_recheck_tasks:
+        raise HTTPException(409, "A browser session check is in progress. Try again shortly.")
 
 
 def _resolve_owner(db: Session, store_id: int | None, account_id: int | None) -> tuple[int, int | None]:
@@ -620,7 +632,7 @@ async def remove_browser_profiles(db: Session, profiles: list[BrowserProfile]) -
     """Stop import tasks and browsers before deleting their persisted owners."""
     paths = []
     for profile in profiles:
-        task = _import_tasks.get(profile.id)
+        task = _import_tasks.get(profile.id) or _login_recheck_tasks.get(profile.id)
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -651,6 +663,7 @@ async def reset_browser_profile_data(
     profile = _get_profile_or_404(db, profile_id)
 
     def check_idle(profile: BrowserProfile) -> None:
+        _require_no_login_recheck(profile_id)
         if profile.status in ("importing", "login_in_progress") or profile_id in _import_tasks:
             raise HTTPException(409, "Finish the active check or cancel the login before resetting browser data.")
 
@@ -704,6 +717,7 @@ async def unlock_browser_profile(
     Chromium process". Cookies and login state are preserved.
     """
     profile = _get_profile_or_404(db, profile_id)
+    _require_no_login_recheck(profile_id)
     if profile.status in ("importing", "login_in_progress"):
         raise HTTPException(
             status_code=409,
@@ -743,6 +757,7 @@ async def start_login(
     _: User = Depends(get_current_user),
 ):
     profile = _get_profile_or_404(db, profile_id)
+    _require_no_login_recheck(profile_id)
     profile = db.query(BrowserProfile).filter_by(id=profile_id).with_for_update().populate_existing().one()
     if profile.status in ("importing", "login_in_progress") or profile_id in _import_tasks:
         raise HTTPException(status_code=409, detail="A check or login is already active.")
@@ -787,6 +802,7 @@ async def finish_login(
     _: User = Depends(get_current_user),
 ):
     profile = _get_profile_or_404(db, profile_id)
+    _require_no_login_recheck(profile_id)
     if profile.status == "importing":
         raise HTTPException(status_code=409, detail="A check is active.")
     session = session_manager.get(profile_id)
@@ -828,6 +844,7 @@ async def cancel_login(
     _: User = Depends(get_current_user),
 ):
     profile = _get_profile_or_404(db, profile_id)
+    _require_no_login_recheck(profile_id)
     if profile.status == "importing":
         raise HTTPException(status_code=409, detail="A check is active.")
     await session_manager.close_session(profile_id)
@@ -885,7 +902,7 @@ async def live_view(websocket: WebSocket, profile_id: int, token: str | None = Q
         db.close()
 
     session = session_manager.get(profile_id)
-    if not session:
+    if not session or profile_id in _login_recheck_tasks:
         await websocket.send_json(
             {"type": "error", "message": "No active browser session. Start login first."}
         )
@@ -973,6 +990,7 @@ def _queue_import(
 ) -> ImportStartResponse:
     # Serialize the profile claim with login and any other import source.
     profile_id = profile.id
+    _require_no_login_recheck(profile_id)
     profile = (
         db.query(BrowserProfile)
         .filter_by(id=profile_id)
@@ -1069,7 +1087,7 @@ async def start_single_order_import(
 
 async def start_scheduled_import(profile_id: int, *, mode: str, max_pages: int) -> bool:
     """Start a due scheduled job. Returns False if the profile is busy / missing."""
-    if not settings.scheduled_jobs_enabled:
+    if not settings.scheduled_jobs_enabled or profile_id in _login_recheck_tasks:
         return False
     db = SessionLocal()
     try:
@@ -1093,6 +1111,91 @@ async def start_scheduled_import(profile_id: int, *, mode: str, max_pages: int) 
         return True
     finally:
         db.close()
+
+
+def _login_recheck_candidates(db: Session) -> ORMQuery[BrowserProfile]:
+    return db.query(BrowserProfile).filter(
+        BrowserProfile.store_id.is_not(None),
+        BrowserProfile.integration.is_(None),
+        BrowserProfile.retailer.in_(SUPPORTED_RETAILERS),
+        BrowserProfile.status.in_(LOGIN_RECHECK_STATUSES),
+    )
+
+
+async def recheck_store_logins() -> None:
+    if not settings.scheduled_jobs_enabled:
+        return
+    with SessionLocal() as db:
+        candidates = (
+            _login_recheck_candidates(db).with_entities(BrowserProfile.id)
+            .order_by(BrowserProfile.id).all()
+        )
+
+    # Probe one saved session at a time so regular browser work can keep running.
+    for (profile_id,) in candidates:
+        if profile_id in _login_recheck_tasks:
+            continue
+        task = asyncio.create_task(_recheck_store_login(profile_id))
+        _login_recheck_tasks[profile_id] = task
+        try:
+            await asyncio.gather(task, return_exceptions=True)
+        finally:
+            _login_recheck_tasks.pop(profile_id, None)
+
+
+async def _recheck_store_login(profile_id: int) -> None:
+    if (profile_id in _import_tasks or profile_id in _closing_profiles_for_reset
+            or session_manager.get(profile_id) is not None):
+        return
+    try:
+        with SessionLocal() as db:
+            profile = _login_recheck_candidates(db).filter_by(id=profile_id).one_or_none()
+            if profile is None:
+                return
+            retailer, status = profile.retailer, profile.status
+
+        data_dir = profile_user_data_dir(
+            profile_id, browser=browser_engine_for_retailer(retailer), create=False,
+        )
+        if not data_dir.is_dir():
+            return
+
+        opening = asyncio.create_task(
+            session_manager.ensure_session(
+                profile_id, mode="session_check", retailer=retailer, wait_for_capacity=False,
+            )
+        )
+        try:
+            try:
+                session = await asyncio.shield(opening)
+            except asyncio.CancelledError:
+                # Deletion and shutdown must wait for the browser to finish opening
+                # before closing it or removing its profile directory.
+                await asyncio.gather(opening, return_exceptions=True)
+                raise
+            async with asyncio.timeout(90):
+                logged_in = await retailer_session_logged_in(session.page, retailer)
+        finally:
+            closing = asyncio.create_task(session_manager.close_session(profile_id))
+            try:
+                await asyncio.shield(closing)
+            except asyncio.CancelledError:
+                await closing
+                raise
+
+        if logged_in:
+            with SessionLocal() as db:
+                profile = (
+                    _login_recheck_candidates(db).filter_by(id=profile_id, retailer=retailer, status=status)
+                    .with_for_update().one_or_none()
+                )
+                if profile is not None:
+                    profile.status = "ready"
+                    profile.last_error = None
+                    db.commit()
+                    logger.info("Recovered signed-in store browser profile %s", profile_id)
+    except Exception:
+        logger.debug("Could not recheck login for store browser profile %s", profile_id, exc_info=True)
 
 
 @router.get("/jobs/{job_id}", response_model=BrowserJobRead)

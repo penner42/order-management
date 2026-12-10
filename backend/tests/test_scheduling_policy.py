@@ -35,6 +35,7 @@ class SchedulingPolicyTests(unittest.TestCase):
             self.assertFalse(buying_groups.run_scheduled_tracking_submit(123))
             self.assertFalse(buying_groups.run_scheduled_received_check(123))
             self.assertFalse(asyncio.run(browser_profiles.start_scheduled_import(123, mode='full', max_pages=3)))
+            asyncio.run(browser_profiles.recheck_store_logins())
             asyncio.run(monarch.scheduled_tick())
             bfmr_orders.worker_tick()
             for db in (groups_db, profiles_db, monarch_db, bfmr_db):

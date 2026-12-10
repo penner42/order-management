@@ -20,11 +20,12 @@ def browser_engine_for_retailer(retailer: str) -> str:
     return "camoufox"
 
 
-def profile_user_data_dir(profile_id: int, *, browser: str = "camoufox") -> Path:
+def profile_user_data_dir(profile_id: int, *, browser: str = "camoufox", create: bool = True) -> Path:
     # Keep engine-specific dirs so switching retailers → Chromium does not reuse a Firefox profile.
     prefix = "chromium-profile" if browser == "chromium" else "camoufox-profile"
     path = profiles_root() / f"{prefix}-{profile_id}"
-    path.mkdir(parents=True, exist_ok=True)
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
     return path
 
 

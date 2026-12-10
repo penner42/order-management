@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import unittest
-from unittest.mock import AsyncMock, Mock, call
+from unittest.mock import AsyncMock, Mock, call, patch
 
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
@@ -13,9 +13,37 @@ from app.browser_automation.session_manager import (
     CostcoSessionWarmupError,
     LiveSession,
     SessionManager,
+    amazon_session_logged_in,
     establish_costco_session,
     looks_like_costco_signin,
+    walmart_session_logged_in,
 )
+
+
+class StoreSessionVerificationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_amazon_requires_a_successful_orders_page(self):
+        async def check(url, ok=True):
+            page = Mock(url="about:blank", query_selector=AsyncMock(return_value=None))
+
+            async def goto(*args, **kwargs):
+                page.url = url
+                return Mock(ok=ok)
+
+            page.goto = AsyncMock(side_effect=goto)
+            return await amazon_session_logged_in(page)
+
+        self.assertFalse(await check("https://www.amazon.com/"))
+        self.assertFalse(await check("https://www.amazon.com/your-orders/orders", ok=False))
+        self.assertTrue(await check("https://www.amazon.com/your-orders/orders"))
+
+    async def test_walmart_allows_time_for_a_sign_in_redirect(self):
+        page = Mock(url="https://www.walmart.com/orders", goto=AsyncMock(return_value=Mock(ok=True)))
+
+        async def redirect(_):
+            page.url = "https://identity.walmart.com/authorize"
+
+        with patch("app.browser_automation.session_manager.asyncio.sleep", side_effect=redirect):
+            self.assertFalse(await walmart_session_logged_in(page))
 
 
 class CostcoSessionWarmupTests(unittest.IsolatedAsyncioTestCase):
@@ -197,6 +225,14 @@ class BrowserSessionManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(manager.get(2), opened)
         self.assertEqual(manager.launch_count, 1)
         await manager.close_session(2)
+
+    async def test_login_recheck_skips_when_browser_capacity_is_in_use(self):
+        manager = _FakeSessionManager(capacity=1)
+        await manager.ensure_session(1, mode="login", retailer="amazon")
+        with self.assertRaisesRegex(TimeoutError, "All browser slots are in use"):
+            await manager.ensure_session(2, mode="session_check", retailer="amazon", wait_for_capacity=False)
+        self.assertIsNone(manager.get(2))
+        await manager.close_session(1)
 
     async def test_concurrent_requests_for_one_profile_launch_once(self) -> None:
         manager = _FakeSessionManager(capacity=2)

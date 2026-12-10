@@ -1,4 +1,4 @@
-"""Background loop that runs per-profile full-check / unshipped schedules."""
+"""Background loops for scheduled jobs and store browser login recovery."""
 from __future__ import annotations
 
 import asyncio
@@ -14,8 +14,10 @@ logger = logging.getLogger(__name__)
 
 # How often the loop wakes to look for due schedules.
 TICK_SECONDS = 1
+LOGIN_RECHECK_SECONDS = 15 * 60
 
 _task: asyncio.Task | None = None
+_login_recheck_task: asyncio.Task | None = None
 _lock = asyncio.Lock()
 
 
@@ -87,23 +89,34 @@ async def _loop() -> None:
         await asyncio.sleep(TICK_SECONDS)
 
 
+async def _login_recheck_loop() -> None:
+    from app.routers.browser_profiles import recheck_store_logins
+
+    await asyncio.sleep(5)
+    while True:
+        try:
+            await recheck_store_logins()
+        except Exception:
+            logger.exception("Store browser login recheck failed")
+        await asyncio.sleep(LOGIN_RECHECK_SECONDS)
+
+
 def start_scheduler() -> None:
-    global _task
+    global _task, _login_recheck_task
     if not settings.scheduled_jobs_enabled:
         logger.info("Scheduled jobs are disabled in this environment")
         return
     if _task is not None and not _task.done():
         return
     _task = asyncio.create_task(_loop(), name="browser-automation-scheduler")
+    _login_recheck_task = asyncio.create_task(_login_recheck_loop(), name="store-browser-login-recheck")
 
 
 async def stop_scheduler() -> None:
-    global _task
-    if _task is None:
-        return
-    _task.cancel()
-    try:
-        await _task
-    except asyncio.CancelledError:
-        pass
+    global _task, _login_recheck_task
+    tasks = [task for task in (_task, _login_recheck_task) if task is not None]
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
     _task = None
+    _login_recheck_task = None
