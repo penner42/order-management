@@ -8,13 +8,17 @@ test('Walmart fulfillment status appears beside UPC before and after tracking is
     { code: 'PREPARING', label: 'Preparing', upc: '042100005264' },
     { code: 'SHIPPED', label: 'On the way', upc: '012345678905', trackingNumber },
     { code: 'DELIVERED', label: 'Delivered' },
+    { code: 'DELAYED', label: 'Delayed' },
+    { code: 'PROCESSING', message: 'Delayed, now arrives tomorrow', label: 'Delayed (Preparing)' },
+    { code: 'IN_TRANSIT', message: 'Delayed', label: 'Delayed (On the way)' },
+    { code: 'CANCELED', label: 'Canceled' },
   ]
   const payload = {
     store: 'walmart',
     externalOrder: { id: data.name('order'), orderDate: new Date().toISOString() },
     shipments: stages.map(stage => ({
       shipmentId: stage.code, trackingNumber: stage.trackingNumber,
-      status: { rawStatusType: stage.code },
+      status: { rawStatusType: stage.code, message: stage.message },
     })),
     items: stages.map(stage => ({
       logicalItemId: stage.code, name: stage.label + ' widget', upc: stage.upc,
@@ -28,6 +32,16 @@ test('Walmart fulfillment status appears beside UPC before and after tracking is
   expect(response.ok(), await response.text()).toBeTruthy()
   const { order_id } = await response.json()
   data.track('/orders', order_id)
+  // Simulate older records saved before the importer normalized Walmart's messages.
+  await app.route('**/api/shipments', async route => {
+    const response = await route.fetch()
+    const shipments = await response.json()
+    for (const shipment of shipments) {
+      if (shipment.tracking_number === trackingNumber) shipment.status = 'Arriving today by 8 pm'
+      if (shipment.status === 'Delayed') shipment.status = 'Delayed, now arrives tomorrow'
+    }
+    await route.fulfill({ response, json: shipments })
+  })
   await app.goto(`/?order_id=${order_id}`)
   const order = app.getByRole('region', { name: `Order ${order_id}`, exact: true })
 

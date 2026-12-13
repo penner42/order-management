@@ -430,7 +430,9 @@ class StoreReimportShipmentAllocationTests(unittest.TestCase):
 
         for code, tracking, expected in (
             ("PREPARING", None, "Preparing"),
+            ("DELAYED", None, "Delayed (Preparing)"),
             ("SHIPPED", "1Z999AA10123456784", "On the way"),
+            ("DELAYED", "1Z999AA10123456784", "Delayed (On the way)"),
             ("DELIVERED", "1Z999AA10123456784", "Delivered"),
         ):
             with self.subTest(code=code):
@@ -483,6 +485,15 @@ class StoreReimportShipmentAllocationTests(unittest.TestCase):
                     self.assertEqual(self.session.query(Shipment).count(), 1)
                     self.assertEqual(saved.tracking_number, "ORDER-1")
                     self.assertEqual(item.status, ItemStatus.SHIPPED)
+                    shipment["status"] = {"rawStatusType": "DELAYED"}
+                    diff = _build_order_diff(self.session, self.order, payload)["shipments"]
+                    self.assertEqual(diff["matched"][0]["fulfillment_status"], "Delayed (On the way)")
+                    _apply_items_and_shipments(
+                        self.session, payload, "walmart", self.order,
+                        external_order_id="ORDER-1", existing_order=True,
+                    )
+                    self.assertEqual(self.session.query(Shipment).one().status, "Delayed (On the way)")
+                    self.assertEqual(saved.tracking_number, "ORDER-1")
                     self.session.rollback()
                     self.session.expunge_all()
                     self.order = self.session.get(Order, order_id)

@@ -2895,7 +2895,7 @@ export default function Orders({ duplicateAudit = false }: { duplicateAudit?: bo
                             const hideAdvanceButton = isPaymentStatus(lowestNext)
                             const trackingRaw = trackingEdits[item.id] ?? getTracking(item.id)
                             const trackingInfo = trackingInfoByItemId[item.id] ?? null
-                            const walmartStatus = isWalmart ? walmartFulfillmentStatusLabel(group.shipment?.status) : null
+                            const walmartStatus = isWalmart ? walmartFulfillmentStatusLabel(group.shipment?.status, group.trackingNumber, item.status) : null
 
                             return (
                               <div key={item.id} className={`rounded-lg border border-brand-200 dark:border-gray-600 bg-white dark:bg-gray-800 p-2 ${getStatusRowClass(effectiveStatus)}`}>
@@ -3206,7 +3206,7 @@ export default function Orders({ duplicateAudit = false }: { duplicateAudit?: bo
                                 const hideAdvanceButton = isPaymentStatus(lowestNext)
                                 const trackingRaw = trackingEdits[item.id] ?? getTracking(item.id)
                                 const trackingInfo = trackingInfoByItemId[item.id] ?? null
-                                const walmartStatus = isWalmart ? walmartFulfillmentStatusLabel(group.shipment?.status) : null
+                                const walmartStatus = isWalmart ? walmartFulfillmentStatusLabel(group.shipment?.status, group.trackingNumber, item.status) : null
                                 const scanRewards = (o.tracking_rewards ?? []).filter((reward) =>
                                   o.items.find((line) => reward.item_ids.includes(line.id))?.id === item.id)
                                 return (

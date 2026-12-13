@@ -12,11 +12,24 @@ function normalizeFulfillmentToken(value: string | null | undefined): string {
 }
 
 // Older imports may hold the retailer's message instead of its status code.
-export function walmartFulfillmentStatusLabel(value: string | null | undefined): string | null {
-  const status = normalizeFulfillmentToken(value)
+export function walmartFulfillmentStatusLabel(
+  value: string | null | undefined,
+  tracking?: string | null,
+  itemStatus?: string
+): string | null {
+  if (itemStatus === 'canceled') return 'Canceled'
+  const status = normalizeFulfillmentToken(value).replace(/[^a-z0-9]+/g, '_')
+  if (/^cancell?ed(_|$)/.test(status)) return 'Canceled'
+  if (/^delayed(_|$)/.test(status)) {
+    if (/^delayed_(preparing|processing)(_|$)/.test(status)) return 'Delayed (Preparing)'
+    if (/^delayed_(on_the_way|shipped|in_transit|out_for_delivery)(_|$)/.test(status) || tracking?.trim()) {
+      return 'Delayed (On the way)'
+    }
+    return 'Delayed'
+  }
   if (/^(?:order_)?placed(?:_|$)/.test(status)) return 'Placed'
   if (/^(?:preparing|processing)(?:_|$)/.test(status)) return 'Preparing'
-  if (/^(?:shipped|on_the_way|in_transit|out_for_delivery)(?:_|$)/.test(status)) return 'On the way'
+  if (/^(?:arrives|arriving|shipped|on_the_way|in_transit|out_for_delivery)(?:_|$)/.test(status)) return 'On the way'
   if (/^delivered(?:_|$)/.test(status)) return 'Delivered'
   return null
 }

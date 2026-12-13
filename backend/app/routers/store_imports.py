@@ -220,7 +220,34 @@ _WALMART_FULFILLMENT_STATUSES = {
     "in_transit": "On the way",
     "out_for_delivery": "On the way",
     "delivered": "Delivered",
+    "arriving": "On the way",
+    "arrives": "On the way",
+    "canceled": "Canceled",
+    "cancelled": "Canceled",
+    # Match specific delayed stages before the generic delayed prefix.
+    "delayed_preparing": "Delayed (Preparing)",
+    "delayed_on_the_way": "Delayed (On the way)",
+    "delayed": "Delayed",
 }
+
+
+def _walmart_status_label(value: Any) -> str | None:
+    token = re.sub(r"[^a-z0-9]+", "_", _normalize_fulfillment_token(value)).strip("_")
+    for code, label in _WALMART_FULFILLMENT_STATUSES.items():
+        if token == code or token.startswith(code + "_"):
+            return label
+    return None
+
+
+def _walmart_delay_status(status: str | None, previous: str | None, tracking: str | None) -> str | None:
+    if status != "Delayed":
+        return status
+    stage = _walmart_status_label(previous)
+    if stage in ("Preparing", "Delayed (Preparing)"):
+        return "Delayed (Preparing)"
+    if stage in ("On the way", "Delayed (On the way)") or tracking:
+        return "Delayed (On the way)"
+    return status
 
 
 def _incoming_shipment_status(
@@ -232,10 +259,17 @@ def _incoming_shipment_status(
     status_message = status_info.get("message")
     status_type = status_info.get("statusType") or status_info.get("rawStatusType")
     if is_walmart:
-        for value in (status_type, status_info.get("normalizedStatus"), status_message):
-            status = _WALMART_FULFILLMENT_STATUSES.get(_normalize_fulfillment_token(value))
-            if status:
-                return status
+        labels = [
+            label for value in (status_type, status_info.get("normalizedStatus"), status_message)
+            if (label := _walmart_status_label(value))
+        ]
+        if labels:
+            if labels[0] in ("Delivered", "Canceled"):
+                return labels[0]
+            if "Delayed" in labels:
+                stage = next((label for label in labels if label != "Delayed"), None)
+                return _walmart_delay_status("Delayed", stage, None)
+            return labels[0]
     if isinstance(status_message, str) and status_message.strip():
         return status_message.strip()
     if isinstance(status_type, str) and status_type.strip():
@@ -498,6 +532,16 @@ def _db_shipment_lookup_key(
         shipment_status=shipment_status,
     )
     db_key = walmart_original or tracking_key
+    # A delay can replace SHIPPED on a store delivery. Match the saved package
+    # without assigning order-id tracking to a still-pending delivery.
+    if (
+        not db_key and store_name.strip().lower() == "walmart"
+        and (_is_walmart_store_delivery_fulfillment(fulfillment_type)
+             or (isinstance(tracking_raw, str) and _is_walmart_555_tracking(tracking_raw)))
+        and _incoming_shipment_status(shipment_status, is_walmart=True) == "Delayed"
+    ):
+        original = str(tracking_raw or "").strip()
+        db_key = original.replace(" ", "").replace("-", "") if _is_walmart_555_tracking(original) else original or external_order_id
     return tracking_key, walmart_original, db_key
 
 
@@ -526,7 +570,7 @@ def _item_slice_key(
         and _is_walmart_store_delivery_fulfillment(fulfillment_type)
     ):
         return tracking_key, walmart_original, shipment_id
-    if db_key:
+    if tracking_key and db_key:
         return tracking_key, walmart_original, db_key
     if shipment_id:
         return tracking_key, walmart_original, shipment_id
@@ -1331,6 +1375,21 @@ def _build_order_diff(
         status_info = inc_ship.get("status") or {}
         incoming_status = _incoming_shipment_status(status_info, is_walmart=is_walmart)
         payload_id = inc_ship.get("shipmentId")
+        existing_s = _find_existing_shipment(
+            existing_shipments_by_lookup_key,
+            db_key=db_key,
+            tracking_key=tracking_key,
+        )
+        if existing_s is None and (not tracking_key or incoming_status == "Delayed") and isinstance(payload_id, str):
+            pending_ids = pending_ids_by_payload_id.get(payload_id, set())
+            if len(pending_ids) == 1:
+                existing_s = pending_shipments[next(iter(pending_ids))]
+        if is_walmart:
+            incoming_status = _walmart_delay_status(
+                incoming_status,
+                existing_s.status if existing_s else None,
+                tracking_key or (existing_s.tracking_number if existing_s else None),
+            )
         fulfillment_status = (
             incoming_status if is_walmart and incoming_status in _WALMART_FULFILLMENT_STATUSES.values()
             else None
@@ -1339,15 +1398,6 @@ def _build_order_diff(
             {"shipment_id": payload_id, "fulfillment_status": fulfillment_status} if is_walmart else {}
         )
 
-        existing_s = _find_existing_shipment(
-            existing_shipments_by_lookup_key,
-            db_key=db_key,
-            tracking_key=tracking_key,
-        )
-        if existing_s is None and not tracking_key and isinstance(payload_id, str):
-            pending_ids = pending_ids_by_payload_id.get(payload_id, set())
-            if len(pending_ids) == 1:
-                existing_s = pending_shipments[next(iter(pending_ids))]
         if existing_s is not None:
             if existing_s.id in used_existing_shipment_ids:
                 continue
@@ -1939,6 +1989,8 @@ def _apply_items_and_shipments(
             new_key = _shipment_delivery_calendar_key(delivery_raw)
             if new_key and old_key != new_key:
                 shipment.delivered_at = delivered_at
+        if is_walmart:
+            normalized_status = _walmart_delay_status(normalized_status, shipment.status, shipment.tracking_number)
         if normalized_status is not None and normalized_status != (shipment.status or "").strip():
             shipment.status = normalized_status
         if walmart_original:
@@ -2042,7 +2094,7 @@ def _apply_items_and_shipments(
         shipment = Shipment(
             user_id=order.user_id,
             tracking_number=tracking_key,
-            status=normalized_status,
+            status=_walmart_delay_status(normalized_status, None, tracking_key) if is_walmart else normalized_status,
             shipped_at=None,
             delivered_at=delivered_at,
             notes=f"Imported from store '{store_name}'.",
