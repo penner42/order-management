@@ -7,6 +7,7 @@ URL hash.  The frontend calls these endpoints:
   POST /orders/apply  – create/update order, items, shipments in one shot
 """
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict
@@ -63,6 +64,7 @@ from app.utils.costco_software import (
 )
 from app.bfmr_orders import capture_import_metadata, enqueue_order, import_identity, matching_import_upc
 from app.utils.costco_import import deduplicate_costco_items
+from app.utils.product_upc import product_upc
 from app.utils.store_delivery import store_status_is_delivered
 
 router = APIRouter(prefix="/integrations/stores", tags=["integrations"])
@@ -863,17 +865,34 @@ def _aggregate_incoming_items_by_name(
     return by_name
 
 
+def _unique_titles_by_upc(lines: Iterable[tuple[str, str | None]]) -> dict[str, str]:
+    """Require a one-to-one mapping even when a product spans shipment rows."""
+    titles: dict[str, set[str]] = defaultdict(set)
+    barcodes: dict[str, set[str | None]] = defaultdict(set)
+    for name, raw_upc in lines:
+        upc = product_upc(raw_upc)
+        barcodes[name].add(upc)
+        if upc:
+            titles[upc].add(name)
+    return {
+        upc: name for upc, names in titles.items() if len(names) == 1
+        for name in names if name and len(barcodes[name]) == 1
+    }
+
+
 def _match_retitled_items(
     normalized: dict[str, Any], existing_items: list[Item], existing_shipments: list[Shipment]
 ) -> dict[str, Any]:
     """Reuse an unambiguous shipment line when the retailer changes its title.
 
     Tracking alone is insufficient: packages can contain multiple products.
-    Require a single product on both sides, equal quantity and equal unit cost.
+    Match a single product per tracking number or a unique Walmart UPC.
+    Require equal quantity and equal unit cost.
     Preserve the local description and all downstream receipt/payment data.
     """
     incoming = normalized.get("items") or []
-    if _resolve_store_name(normalized.get("store") or "") == best_buy_import.STORE_NAME:
+    store = _resolve_store_name(normalized.get("store") or "")
+    if store == best_buy_import.STORE_NAME:
         titles_by_line: dict[str, set[str]] = defaultdict(set)
         for item in existing_items:
             if item.import_line_key and item.description:
@@ -908,13 +927,25 @@ def _match_retitled_items(
             if tracking:
                 incoming_names_by_tracking.setdefault(tracking, set()).add(name)
 
-    candidates: dict[str, set[str]] = {}
+    pairs: set[tuple[str, str]] = set()
+    if store == "Walmart":
+        # Store deliveries can share order-number tracking, or have none yet.
+        local_titles = _unique_titles_by_upc(
+            ((row.description or "").strip(), row.upc) for row in existing_items
+        )
+        incoming_titles = _unique_titles_by_upc(
+            ((row.get("name") or "").strip(), row.get("upc")) for row in incoming
+        )
+        for upc in local_titles.keys() & incoming_titles.keys():
+            pairs.add((incoming_titles[upc], local_titles[upc]))
+
     for tracking, names in incoming_names_by_tracking.items():
         local_names = existing_names_by_tracking.get(tracking, set())
-        if len(names) != 1 or len(local_names) != 1:
-            continue
-        name = next(iter(names))
-        local_name = next(iter(local_names))
+        if len(names) == len(local_names) == 1:
+            pairs.add((next(iter(names)), next(iter(local_names))))
+
+    candidates: dict[str, set[str]] = {}
+    for name, local_name in pairs:
         if name in existing_by_name or local_name in incoming_by_name:
             continue
         rows = existing_by_name[local_name]

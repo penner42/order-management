@@ -191,6 +191,57 @@ class StoreReimportShipmentAllocationTests(unittest.TestCase):
         self.session.commit()
         self.assertEqual(self.session.query(Item).count(), 1)
 
+    def test_walmart_retitled_item_on_shared_delivery_keeps_original_payout(self) -> None:
+        payload = self._payload([("delivery", None, 2)])
+        payload.update(store="walmart", externalOrder={"id": "ORDER-1"})
+        shipment = payload["shipments"][0]
+        shipment.update(fulfillmentType="SC_DELIVERY", status={"rawStatusType": "PLACED"})
+        hp = payload["items"][0]
+        hp.update(name="HP OmniBook 3 16 inch", upc="826581450269", pricing={"unitPrice": 299})
+        acer = dict(hp, name="Acer Aspire Lite", upc="195133364140", pricing={"unitPrice": 349})
+        payload["items"].append(acer)
+        _apply_items_and_shipments(
+            self.session, payload, "walmart", self.order, item_payouts=[300, 349],
+            external_order_id="ORDER-1",
+        )
+        self.session.commit()
+        original_ids = [item.id for item in self.session.query(Item).order_by(Item.id)]
+
+        hp["name"] = "HP OmniBook 3, 16 inch"
+        payload["items"].reverse()
+        shipment["status"] = {"rawStatusType": "DELIVERED"}
+        for _ in range(2):
+            diff = _build_order_diff(self.session, self.order, payload)
+            self.assertEqual(diff["items"]["added"], [])
+            _apply_items_and_shipments(
+                self.session, payload, "walmart", self.order,
+                external_order_id="ORDER-1", existing_order=True,
+            )
+            self.session.commit()
+            rows = self.session.query(Item).order_by(Item.id).all()
+            self.assertEqual([item.id for item in rows], original_ids)
+            self.assertEqual(rows[0].description, "HP OmniBook 3 16 inch")
+            self.assertEqual([item.price_sold for item in rows], [300, 349])
+            self.assertEqual(self._item_rows(), [(2, ItemStatus.SHIPPED, "ORDER-1")] * 2)
+
+    def test_walmart_retitled_item_requires_unique_upc_and_matching_price_and_quantity(self) -> None:
+        first, _ = self._add_item(status=ItemStatus.PURCHASED)
+        other, _ = self._add_item(status=ItemStatus.PURCHASED)
+        first.upc = other.upc = "826581450269"
+        other.description = "Another product"
+        self.session.commit()
+        payload = self._payload([("delivery", None, 1)])
+        payload["store"] = "walmart"
+        incoming = payload["items"][0]
+        incoming.update(name="New title", upc=first.upc)
+        self.assertTrue(_build_order_diff(self.session, self.order, payload)["items"]["added"])
+        other.upc = "195133364140"
+        self.session.commit()
+        for price, qty in [(81, 1), (80, 2)]:
+            incoming["pricing"]["unitPrice"] = price
+            incoming["quantities"]["ordered"] = qty
+            self.assertTrue(_build_order_diff(self.session, self.order, payload)["items"]["added"])
+
     def test_shared_tracking_does_not_merge_distinct_products(self) -> None:
         self._add_item(status=ItemStatus.SCANNED, tracking="TRACK-A")
         other, _ = self._add_item(status=ItemStatus.SCANNED, tracking="TRACK-A")
