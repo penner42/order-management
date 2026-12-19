@@ -21,7 +21,7 @@ import type {
   Order,
   OrderListPage,
   BuyingGroup,
-  Shipment,
+  OrderShipment,
   Store,
   StoreAccount,
   PaymentMethod,
@@ -297,7 +297,7 @@ export default function Orders({ duplicateAudit = false }: { duplicateAudit?: bo
   const [submittingTrackingItemId, setSubmittingTrackingItemId] = useState<number | null>(null)
   const [trackingSubmitAlert, setTrackingSubmitAlert] = useState<string | null>(null)
   const [goBuyMeReview, setGoBuyMeReview] = useState<{ itemId: number; review: GoBuyMeReservationChoice } | null>(null)
-  const [shipments, setShipments] = useState<Shipment[]>([])
+  const [shipmentsByItem, setShipmentsByItem] = useState<Record<number, OrderShipment>>({})
   const [copyingId, setCopyingId] = useState<number | null>(null)
   const [copiedAllTracking, setCopiedAllTracking] = useState(false)
   const [downloadingInvoiceId, setDownloadingInvoiceId] = useState<number | null>(null)
@@ -417,6 +417,7 @@ export default function Orders({ duplicateAudit = false }: { duplicateAudit?: bo
 
   const applyOrdersPage = (data: OrderListPage) => {
     setOrders(data.items)
+    setShipmentsByItem(data.shipments_by_item ?? {})
     setAuditFindings(data.audit_findings ?? {})
     setTotalOrders(data.total)
     setTotalPages(data.pages)
@@ -829,13 +830,11 @@ export default function Orders({ duplicateAudit = false }: { duplicateAudit?: bo
   useEffect(() => {
     Promise.all([
       api.get<BuyingGroup[]>('/buying-groups'),
-      api.get<Shipment[]>('/shipments'),
       api.get<Store[]>('/stores'),
       api.get<PaymentMethod[]>('/payment-methods'),
     ])
-      .then(async ([groupsData, shipmentsData, storesData, pmData]) => {
+      .then(async ([groupsData, storesData, pmData]) => {
         setGroups(groupsData)
-        setShipments(shipmentsData)
         setStores(storesData)
         setPaymentMethods(pmData)
         const allAccountsByStore: Record<number, StoreAccount[]> = {}
@@ -938,16 +937,7 @@ export default function Orders({ duplicateAudit = false }: { duplicateAudit?: bo
     })
   }, [paymentMethods, flatPaymentMethods])
 
-  const itemIdToTracking = useMemo(
-    () =>
-      shipments.reduce<Record<number, string>>((acc, s) => {
-        const tn = s.tracking_number?.trim()
-        if (tn) for (const si of s.shipment_items || []) acc[si.item_id] = tn
-        return acc
-      }, {}),
-    [shipments]
-  )
-  const getTracking = (itemId: number) => itemIdToTracking[itemId] ?? ''
+  const getTracking = (itemId: number) => shipmentsByItem[itemId]?.tracking_number?.trim() ?? ''
 
   useEffect(() => {
     const fetchTrackingInfos = async () => {
@@ -983,30 +973,20 @@ export default function Orders({ duplicateAudit = false }: { duplicateAudit?: bo
     }
 
     void fetchTrackingInfos()
-  }, [orders, shipments, trackingEdits])
+  }, [orders, shipmentsByItem, trackingEdits])
 
-  const getShipmentForItem = (itemId: number) =>
-    shipments.find((s) => s.shipment_items?.some((si) => si.item_id === itemId))
-
-  type ItemGroup = { key: string; label: string; trackingNumber: string | null; shipment: Shipment | null; items: Item[] }
+  type ItemGroup = { key: string; label: string; trackingNumber: string | null; shipment: OrderShipment | null; items: Item[] }
   const groupOrderItemsByShipment = (order: Order): ItemGroup[] => {
-    const itemIdToShipment = new Map<number, { shipment: Shipment; trackingNumber: string }>()
-    for (const s of shipments) {
-      const tn = s.tracking_number?.trim() ?? ''
-      for (const si of s.shipment_items ?? []) {
-        itemIdToShipment.set(si.item_id, { shipment: s, trackingNumber: tn })
-      }
-    }
     const byKey = new Map<string | number, ItemGroup>()
     for (const item of order.items ?? []) {
-      const info = itemIdToShipment.get(item.id)
-      const key = info ? info.shipment.id : 'unshipped'
+      const shipment = shipmentsByItem[item.id]
+      const key = shipment?.id ?? 'unshipped'
       if (!byKey.has(key)) {
         byKey.set(key, {
           key: String(key),
-          label: info ? 'Shipment' : 'Unshipped',
-          trackingNumber: info?.trackingNumber ?? null,
-          shipment: info?.shipment ?? null,
+          label: shipment ? 'Shipment' : 'Unshipped',
+          trackingNumber: shipment?.tracking_number?.trim() ?? null,
+          shipment: shipment ?? null,
           items: [],
         })
       }
@@ -1020,35 +1000,17 @@ export default function Orders({ duplicateAudit = false }: { duplicateAudit?: bo
     return [...(unshipped ? [unshipped] : []), ...shipped]
   }
 
-  const removeItemFromShipment = async (shipment: Shipment, itemId: number) => {
-    const remaining = (shipment.shipment_items ?? [])
-      .filter((si) => si.item_id !== itemId)
-      .map((si) => si.item_id)
-    if (remaining.length === 0) await api.delete(`/shipments/${shipment.id}`)
-    else await api.patch(`/shipments/${shipment.id}`, { item_ids: remaining })
-  }
-
   const saveItemTracking = async (itemId: number, newValue: string) => {
     const trimmed = newValue.trim()
     setSavingTrackingId(itemId)
     try {
-      const shipment = getShipmentForItem(itemId)
+      const shipment = shipmentsByItem[itemId]
       if (trimmed) {
-        if (shipment) {
-          await removeItemFromShipment(shipment, itemId)
-          await api.post('/shipments', { item_ids: [itemId], tracking_number: trimmed })
-        } else {
-          await api.post('/shipments', { item_ids: [itemId], tracking_number: trimmed })
-        }
+        await api.post('/shipments', { item_ids: [itemId], tracking_number: trimmed })
       } else if (shipment) {
-        await removeItemFromShipment(shipment, itemId)
+        await api.delete(`/shipments/${shipment.id}/items/${itemId}`)
       }
-      const [ordersData, shipmentsData] = await Promise.all([
-        api.get<OrderListPage>(ordersPath),
-        api.get<Shipment[]>('/shipments'),
-      ])
-      applyOrdersPage(ordersData)
-      setShipments(shipmentsData)
+      applyOrdersPage(await api.get<OrderListPage>(ordersPath))
       setTrackingEdits((prev) => {
         const next = { ...prev }; delete next[itemId]; return next
       })
@@ -1151,12 +1113,7 @@ export default function Orders({ duplicateAudit = false }: { duplicateAudit?: bo
         tracking_number: tracking,
         shipped_at: state.shippedAt ? `${state.shippedAt}T00:00:00.000Z` : undefined,
       })
-      const [ordersData, shipmentsData] = await Promise.all([
-        api.get<OrderListPage>(ordersPath),
-        api.get<Shipment[]>('/shipments'),
-      ])
-      applyOrdersPage(ordersData)
-      setShipments(shipmentsData)
+      applyOrdersPage(await api.get<OrderListPage>(ordersPath))
       setSelectedItemIds((prev) => {
         const next = new Set(prev); ids.forEach((id) => next.delete(id)); return next
       })
@@ -1296,11 +1253,16 @@ export default function Orders({ duplicateAudit = false }: { duplicateAudit?: bo
     }
   }
 
+  // Order patches return every line. Keep the filtered items that match this page’s shipment data.
+  const applyOrderUpdate = (updated: Order) => {
+    setOrders((prev) => prev.map((o) => o.id === updated.id ? { ...updated, items: o.items } : o))
+  }
+
   const updateOrder = async (orderId: number, data: Partial<Order>) => {
     setSavingOrderId(orderId)
     try {
       const updated = await api.patch<Order>(`/orders/${orderId}`, data)
-      setOrders((prev) => prev.map((o) => (o.id === orderId ? updated : o)))
+      applyOrderUpdate(updated)
     } catch (e) {
       console.error(e)
     } finally {
@@ -1313,7 +1275,7 @@ export default function Orders({ duplicateAudit = false }: { duplicateAudit?: bo
     try {
       const payload = payment_methods.map((pm) => ({ payment_method_id: pm.payment_method_id, amount: pm.amount?.trim() || null }))
       const updated = await api.patch<Order>(`/orders/${orderId}`, { payment_methods: payload })
-      setOrders((prev) => prev.map((o) => (o.id === orderId ? updated : o)))
+      applyOrderUpdate(updated)
     } catch (e) {
       console.error(e)
     } finally {
@@ -1444,12 +1406,7 @@ export default function Orders({ duplicateAudit = false }: { duplicateAudit?: bo
     setDeletingItemId(itemId)
     try {
       await api.delete(`/items/${itemId}`)
-      const [ordersData, shipmentsData] = await Promise.all([
-        api.get<OrderListPage>(ordersPath),
-        api.get<Shipment[]>('/shipments'),
-      ])
-      applyOrdersPage(ordersData)
-      setShipments(shipmentsData)
+      applyOrdersPage(await api.get<OrderListPage>(ordersPath))
       setSelectedItemIds((prev) => { const next = new Set(prev); next.delete(itemId); return next })
       setItemEdits((prev) => { const next = { ...prev }; delete next[itemId]; return next })
       setTrackingEdits((prev) => { const next = { ...prev }; delete next[itemId]; return next })
@@ -1464,12 +1421,7 @@ export default function Orders({ duplicateAudit = false }: { duplicateAudit?: bo
     if (itemIds.length === 0) return
     try {
       await api.post('/items/bulk-delete', { item_ids: itemIds })
-      const [ordersData, shipmentsData] = await Promise.all([
-        api.get<OrderListPage>(ordersPath),
-        api.get<Shipment[]>('/shipments'),
-      ])
-      applyOrdersPage(ordersData)
-      setShipments(shipmentsData)
+      applyOrdersPage(await api.get<OrderListPage>(ordersPath))
       const idSet = new Set(itemIds)
       setSelectedItemIds((prev) => {
         const next = new Set(prev)
@@ -1647,12 +1599,12 @@ export default function Orders({ duplicateAudit = false }: { duplicateAudit?: bo
     const numbers = new Set<string>()
     for (const o of visibleOrders) {
       for (const item of o.items ?? []) {
-        const tn = (trackingEdits[item.id] ?? itemIdToTracking[item.id] ?? '').trim()
+        const tn = (trackingEdits[item.id] ?? shipmentsByItem[item.id]?.tracking_number ?? '').trim()
         if (tn) numbers.add(tn)
       }
     }
     return [...numbers]
-  }, [visibleOrders, trackingEdits, itemIdToTracking])
+  }, [visibleOrders, trackingEdits, shipmentsByItem])
 
   const copyAllVisibleTrackingNumbers = () => {
     if (visibleTrackingNumbers.length === 0) return

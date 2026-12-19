@@ -16,15 +16,16 @@ test('Orders shows a tracking reward once, including filtered lines and shared o
   const orders = [makeOrder(987651, [987651, 987652]), makeOrder(987653, [987653])]
   await app.route('**/api/buying-groups', route => route.fulfill({ json: [group] }))
   await app.route('**/api/stores', route => route.fulfill({ json: [{ id: 987650, name: 'Mock reward store' }] }))
-  await app.route('**/api/shipments', route => route.fulfill({ json: [{
-    id: 987650, tracking_number: 'TRACK', shipment_items: [987651, 987652].map(item_id => ({ item_id })),
-  }, { id: 987651, tracking_number: 'SHIPPING-ALIAS', shipment_items: [{ item_id: 987653 }] }] }))
   await app.route('**/api/orders/paged?*', async route => {
     const url = new URL(route.request().url())
     const page = Number(url.searchParams.get('page') ?? 1)
     const filtered = !!url.searchParams.get('q')
     const order = filtered ? { ...orders[0], items: [orders[0].items[1]] } : orders[page - 1]
+    const shipment = order.id === orders[0].id
+      ? { id: 987650, tracking_number: 'TRACK', status: null }
+      : { id: 987651, tracking_number: 'SHIPPING-ALIAS', status: null }
     await route.fulfill({ json: { items: [order], page: filtered ? 1 : page,
+      shipments_by_item: Object.fromEntries(order.items.map(item => [item.id, shipment])),
       per_page: 25, total: filtered ? 1 : 26, pages: filtered ? 1 : 2, available_buying_group_ids: [group.id] } })
   })
   await app.reload()

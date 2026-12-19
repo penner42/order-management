@@ -108,8 +108,15 @@ class DuplicateAuditFinding(BaseModel):
     reasons: list[str]
 
 
+class OrderShipment(BaseModel):
+    id: int
+    tracking_number: str | None
+    status: str | None
+
+
 class OrderListPage(BaseModel):
     items: list[OrderRead]
+    shipments_by_item: dict[int, OrderShipment]
     page: int
     per_page: int
     total: int

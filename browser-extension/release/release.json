@@ -1,7 +1,7 @@
 {
   "version": "0.1.42",
-  "fingerprint": "dec6a5abd316e09c59a5423850e1171aeab065fca6a6a1c2ae39c10bb8b90a77",
-  "built_at": "2026-11-25T21:19:38.901732+00:00",
+  "fingerprint": "38593871e74d8fc05d479f716a49207e1a0b4492d81a9cd8b637c3e3803f720a",
+  "built_at": "2026-12-13T21:28:37.594773+00:00",
   "chrome_filename": "order-manager-0.1.42.crx",
   "firefox_filename": "order_manager_browser_integration-0.1.42.xpi"
 }

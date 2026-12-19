@@ -1,4 +1,5 @@
 import { test, expect } from './fixtures'
+import type { OrderListPage } from '../../src/api/types'
 
 test('Walmart fulfillment status appears beside UPC before and after tracking is assigned', async ({ app, data }) => {
   const store = await data.create('/stores', { name: data.name('store') })
@@ -33,14 +34,14 @@ test('Walmart fulfillment status appears beside UPC before and after tracking is
   const { order_id } = await response.json()
   data.track('/orders', order_id)
   // Simulate older records saved before the importer normalized Walmart's messages.
-  await app.route('**/api/shipments', async route => {
+  await app.route('**/api/orders/paged?*', async route => {
     const response = await route.fetch()
-    const shipments = await response.json()
-    for (const shipment of shipments) {
+    const page: OrderListPage = await response.json()
+    for (const shipment of Object.values(page.shipments_by_item)) {
       if (shipment.tracking_number === trackingNumber) shipment.status = 'Arriving today by 8 pm'
       if (shipment.status === 'Delayed') shipment.status = 'Delayed, now arrives tomorrow'
     }
-    await route.fulfill({ response, json: shipments })
+    await route.fulfill({ response, json: page })
   })
   await app.goto(`/?order_id=${order_id}`)
   const order = app.getByRole('region', { name: `Order ${order_id}`, exact: true })

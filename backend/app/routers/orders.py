@@ -22,7 +22,7 @@ from app.models import (
     ShipmentItem,
 )
 from app.models.user import get_default_app_user_id
-from app.schemas.order import OrderRead, OrderCreate, OrderUpdate, OrderPaymentMethodCreate, OrderListPage, DuplicateAuditReview
+from app.schemas.order import OrderRead, OrderCreate, OrderUpdate, OrderPaymentMethodCreate, OrderListPage, OrderShipment, DuplicateAuditReview
 from app.schemas.item import ItemCreateNested
 from app.utils.invoices import invoice_pdf_path
 from app.utils.duplicate_audit import find_duplicate_orders
@@ -338,6 +338,22 @@ def list_orders(
     )
 
 
+def _page_shipments(db: Session, orders: list[OrderRead]) -> dict[int, OrderShipment]:
+    # Use the final item list so search and status filters also restrict shipment data.
+    item_ids = [item.id for order in orders if order.status != "personal" for item in order.items]
+    if not item_ids:
+        return {}
+    rows = (
+        db.query(ShipmentItem.item_id, Shipment.id, Shipment.tracking_number, Shipment.status)
+        .join(Shipment, Shipment.id == ShipmentItem.shipment_id)
+        .filter(ShipmentItem.item_id.in_(item_ids))
+    )
+    return {
+        item_id: OrderShipment(id=shipment_id, tracking_number=tracking, status=status)
+        for item_id, shipment_id, tracking, status in rows
+    }
+
+
 @router.get("/paged", response_model=OrderListPage)
 def list_orders_paged(
     db: Session = Depends(get_db),
@@ -431,6 +447,7 @@ def list_orders_paged(
     )
     return OrderListPage(
         items=items,
+        shipments_by_item=_page_shipments(db, items),
         page=page,
         per_page=per_page,
         total=total,

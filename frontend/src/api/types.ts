@@ -196,6 +196,7 @@ export interface BfmrOrderTask {
 
 export interface OrderListPage {
   items: Order[]
+  shipments_by_item: Record<number, OrderShipment>
   page: number
   per_page: number
   total: number
@@ -212,6 +213,8 @@ export interface DuplicateAuditFinding {
   confidence: 'likely' | 'possible'
   reasons: string[]
 }
+
+export type OrderShipment = Pick<Shipment, 'id' | 'tracking_number' | 'status'>
 
 export interface ShipmentItem {
   id: number

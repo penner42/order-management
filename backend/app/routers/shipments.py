@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.auth import get_current_user
 from app.database import get_db
-from app.models import Item, Order, Shipment, ShipmentItem, User
+from app.models import Item, Order, Payment, PaymentLineItem, Shipment, ShipmentItem, User
 from app.models.item import advance_item_to_shipped
 from app.models.user import get_default_app_user_id
 from app.schemas.shipment import ShipmentCreate, ShipmentRead, ShipmentUpdate
@@ -14,6 +14,17 @@ from app.utils.dates import to_date_only
 
 
 router = APIRouter(prefix="/shipments", tags=["shipments"])
+
+
+def _shipment_details(db: Session):
+    # ItemRead includes payment dates, even when an item has no payment.
+    return db.query(Shipment).options(
+        joinedload(Shipment.shipment_items)
+        .joinedload(ShipmentItem.item)
+        .selectinload(Item.payment_line_items)
+        .joinedload(PaymentLineItem.payment)
+        .joinedload(Payment.monarch_receipt_link)
+    )
 
 
 @router.get("", response_model=list[ShipmentRead])
@@ -36,8 +47,7 @@ def list_shipments(db: Session = Depends(get_db), _: User = Depends(get_current_
         .exists()
     )
     return (
-        db.query(Shipment)
-        .options(joinedload(Shipment.shipment_items).joinedload(ShipmentItem.item))
+        _shipment_details(db)
         .filter(has_visible_item | has_no_items)
         .order_by(Shipment.created_at.desc())
         .all()
@@ -107,12 +117,7 @@ def create_shipment(data: ShipmentCreate, db: Session = Depends(get_db), current
 
 @router.get("/{shipment_id}", response_model=ShipmentRead)
 def get_shipment(shipment_id: int, db: Session = Depends(get_db), _: User = Depends(get_current_user)):
-    shipment = (
-        db.query(Shipment)
-        .options(joinedload(Shipment.shipment_items).joinedload(ShipmentItem.item))
-        .filter(Shipment.id == shipment_id)
-        .first()
-    )
+    shipment = _shipment_details(db).filter(Shipment.id == shipment_id).first()
     if not shipment:
         raise HTTPException(status_code=404, detail="Shipment not found")
     return shipment
@@ -138,6 +143,18 @@ def update_shipment(shipment_id: int, data: ShipmentUpdate, db: Session = Depend
     db.commit()
     db.refresh(shipment)
     return shipment
+
+
+@router.delete("/{shipment_id}/items/{item_id}", status_code=204)
+def remove_shipment_item(shipment_id: int, item_id: int, db: Session = Depends(get_db), _: User = Depends(get_current_user)):
+    # A page can show only part of a shipment. Never replace its membership from that page.
+    shipment = db.query(Shipment).filter_by(id=shipment_id).with_for_update().first()
+    links = db.query(ShipmentItem).filter_by(shipment_id=shipment_id)
+    if not shipment or not links.filter_by(item_id=item_id).delete(synchronize_session=False):
+        raise HTTPException(status_code=404, detail="Shipment item not found")
+    if not links.first():
+        db.delete(shipment)
+    db.commit()
 
 
 @router.delete("/{shipment_id}", status_code=204)
