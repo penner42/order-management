@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { api } from '../api/client'
 import ReceiptLinkDialog from '../components/ReceiptLinkDialog'
@@ -56,7 +56,7 @@ interface ReceivingUnknownReceipt {
   receipt_id: string | null
   tracking_number: string
   tracking_numbers?: string[]
-  source_data?: Record<string, unknown>
+  has_source_data?: boolean
   bg_order_id: string | null
   description: string | null
   quantity: number | null
@@ -86,10 +86,8 @@ interface ReceivingSession {
   created_at: string | null
   not_found_count: number
   void_skipped_count: number
-  searched_trackings: string[]
-  raw_csv: string
-  csv_row_count: number
-  unmatched: ReceivingUnmatched[]
+  has_raw_csv: boolean
+  unmatched_count: number
   unknown_receipts?: ReceivingUnknownReceipt[]
   damaged_items?: ReceivingDamagedItem[] | null
   damaged_items_error?: boolean
@@ -159,24 +157,292 @@ function buildEdits(matches: ReceivingMatch[]): Record<string, RowEdit> {
   return next
 }
 
-function ReceivingGroupSection({
+type DiagnosticData = ReceivingUnmatched[] | string | Record<string, unknown>
+
+const DiagnosticPanel = memo(function DiagnosticPanel({ path, label, fixedLabel = false }: { path: string; label: string; fixedLabel?: boolean }) {
+  const [open, setOpen] = useState(false)
+  const [data, setData] = useState<DiagnosticData | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [loading, setLoading] = useState(false)
+  const load = async () => {
+    setLoading(true)
+    setError(null)
+    try {
+      setData(await api.get<DiagnosticData>(path))
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not load receiving details')
+    } finally {
+      setLoading(false)
+    }
+  }
+  return (
+    <div className="mb-2">
+      <button type="button" aria-expanded={open} className="text-xs text-brand-600 dark:text-brand-400 hover:underline"
+        onClick={() => {
+          if (!open && data === null && !loading) void load()
+          setOpen(!open)
+        }}>
+        {fixedLabel ? label : (open ? 'Hide ' : 'Show ') + label}
+      </button>
+      {open && loading && <p role="status">Loading details…</p>}
+      {open && error && <p role="alert">{error} <button className="underline" onClick={load}>Retry</button></p>}
+      {open && data !== null && (Array.isArray(data) ? (
+        <div className="max-h-80 overflow-auto text-sm text-ink-muted">
+          <p>{data.length} local item(s) not matched as received.</p>
+          <ul>{data.map(item => <li key={item.item_id}>
+            {item.store_order_number || `Order ${item.order_id}`} · {item.quantity}× {item.description || '—'} · {item.tracking_numbers.join(', ')}
+          </li>)}</ul>
+        </div>
+      ) : (
+        <pre className="mt-2 text-xs font-mono whitespace-pre-wrap break-all min-w-[16rem] max-h-80 overflow-auto">
+          {typeof data === 'string' ? data.trim() || '(empty response body)' : JSON.stringify(data, null, 2)}
+        </pre>
+      ))}
+    </div>
+  )
+})
+
+const MatchRow = memo(function MatchRow({ m, edit, applied, applying, setRow, unlink }: {
+  m: ReceivingMatch
+  edit: RowEdit
+  applied: boolean
+  applying: boolean
+  setRow: (match: ReceivingMatch, patch: Partial<RowEdit>) => void
+  unlink: (receiptKey: string) => void
+}) {
+  const isNotReceived = m.match_kind === 'not_received'
+  const rowClass = applied
+    ? 'bg-emerald-50/50 dark:bg-emerald-900/15 opacity-60'
+    : isNotReceived
+      ? 'bg-slate-50/80 dark:bg-gray-800/40'
+      : m.amount_discrepancy
+        ? 'bg-amber-50/80 dark:bg-amber-900/25'
+        : ''
+  return (
+    <tr
+      className={`border-b border-brand-100 dark:border-gray-700 last:border-0 ${rowClass}`}
+    >
+      <td className="py-2 px-2 align-top">
+        {isNotReceived ? (
+          <span className="text-ink-muted text-xs">—</span>
+        ) : (
+          <input
+            type="checkbox"
+            checked={!!edit?.selected && !applied}
+            disabled={applied}
+            onChange={(e) => setRow(m, { selected: e.target.checked })}
+            aria-label={`Select item ${m.description || m.item_id}`}
+          />
+        )}
+      </td>
+      <td className="py-2 px-2 align-top">
+        <Link
+          to={`/?q=${encodeURIComponent(m.store_order_number || String(m.order_id))}`}
+          className="text-brand-600 dark:text-brand-400 hover:underline font-mono text-xs"
+        >
+          {m.store_order_number || `Order ${m.order_id}`}
+        </Link>
+      </td>
+      <td className="py-2 px-2 align-top text-ink">
+        <div>
+          {m.quantity}× {m.description || '—'}
+          {m.receipt_upc && <div className="text-xs text-ink-muted">Receipt UPC: {m.receipt_upc}</div>}
+        </div>
+        {isNotReceived ? (
+          <div className="text-xs text-ink-muted mt-0.5">
+            Not received — remainder keeps tracking and becomes needs review after apply
+          </div>
+        ) : (
+          <>
+            {m.update_receipt_only && (
+              <div className="text-xs text-ink-muted mt-0.5">
+                Preserve current status — update receipt details
+              </div>
+            )}
+            {m.manual_receipt_key && !applied && <div className="mt-1 text-xs">
+              <span>Manually linked · </span>
+              <button type="button" disabled={applying} className="text-brand-600 hover:underline"
+                onClick={() => unlink(m.manual_receipt_key!)}>Unlink</button>
+            </div>}
+            {applied && (
+              <div className="text-xs text-emerald-700 dark:text-emerald-400 mt-0.5">
+                Applied
+              </div>
+            )}
+          </>
+        )}
+      </td>
+      <td className="py-2 px-2 align-top font-mono text-xs text-ink">{m.tracking_number}</td>
+      <td className="py-2 px-2 align-top text-right tabular-nums text-ink">
+        {fmtMoney(m.expected_amount)}
+      </td>
+      <td className="py-2 px-2 align-top text-right tabular-nums text-ink">
+        {isNotReceived ? '—' : fmtMoney(m.received_ext_total)}
+      </td>
+      <td className="py-2 px-2 align-top text-right tabular-nums text-ink">
+        {isNotReceived ? '—' : fmtMoney(m.reward ?? m.confirmed_reward)}
+      </td>
+      <td className="py-2 px-2 align-top">
+        {isNotReceived ? (
+          <span className="text-ink-muted">—</span>
+        ) : (
+          <input
+            type="text"
+            value={edit?.receipt_id ?? ''}
+            disabled={applied || !!m.manual_receipt_key}
+            onChange={(e) => setRow(m, { receipt_id: e.target.value })}
+            className="w-full min-w-[7rem] h-8 rounded border border-brand-200 dark:border-gray-600 px-2 py-1 text-sm bg-white dark:bg-gray-700 disabled:opacity-60"
+            aria-label="Receipt ID"
+          />
+        )}
+      </td>
+      <td className="py-2 px-2 align-top">
+        {isNotReceived ? (
+          <span className="text-ink-muted">—</span>
+        ) : (
+          <input
+            type="date"
+            value={edit?.scanned_date ?? ''}
+            disabled={applied}
+            onChange={(e) => setRow(m, { scanned_date: e.target.value })}
+            className="h-8 rounded border border-brand-200 dark:border-gray-600 px-2 py-1 text-sm bg-white dark:bg-gray-700 disabled:opacity-60"
+            aria-label="Scan date"
+          />
+        )}
+      </td>
+      <td className="py-2 px-2 align-top">
+        {m.tracking_reward_adjusted_price != null ? (
+          <span className="text-xs text-ink">Separate tracking reward from payout</span>
+        ) : !isNotReceived && m.amount_discrepancy && m.received_ext_total != null ? (
+          <label className="inline-flex items-center gap-1.5 text-xs text-ink">
+            <input
+              type="checkbox"
+              checked={!!edit?.use_received_total}
+              disabled={applied}
+              onChange={(e) => setRow(m, { use_received_total: e.target.checked })}
+            />
+            <span>Use received</span>
+          </label>
+        ) : (
+          <span className="text-ink-muted">—</span>
+        )}
+      </td>
+    </tr>
+  )
+})
+
+const UnresolvedReceipts = memo(function UnresolvedReceipts({
+  unknownReceipts, applying, diagnostics, selectedReceiptKeys, setSelectedReceiptKeys, setLinkReceipts,
+}: {
+  unknownReceipts: ReceivingUnknownReceipt[]
+  applying: boolean
+  diagnostics: string
+  selectedReceiptKeys: Set<string>
+  setSelectedReceiptKeys: React.Dispatch<React.SetStateAction<Set<string>>>
+  setLinkReceipts: (receipts: ReceivingUnknownReceipt[]) => void
+}) {
+  const selectedReceipts = unknownReceipts.filter(receipt => receipt.receipt_key &&
+    selectedReceiptKeys.has(receipt.receipt_key) && receipt.linkable !== false)
+  return (
+    <details className="mb-6">
+      <summary className="cursor-pointer font-semibold text-ink dark:text-gray-100 mb-1">
+        Unresolved receipt items ({unknownReceipts.length} {unknownReceipts.length === 1 ? 'receipt' : 'receipts'})
+      </summary>
+      <p className="text-sm text-ink-muted dark:text-gray-400 mb-3">
+        Unmatched warehouse receipt items appear here. Confirmed items can be linked to order lines; unconfirmed items and unavailable details remain for review.
+      </p>
+      {selectedReceipts.length > 0 && <div className="flex items-center gap-3 text-sm mb-3">
+        <span aria-live="polite">{selectedReceipts.length} selected</span>
+        <button type="button" disabled={applying} className="text-brand-600 hover:underline"
+          onClick={() => setLinkReceipts(selectedReceipts)}>Link selected receipts</button>
+        <button type="button" disabled={applying} className="text-ink-muted hover:underline"
+          onClick={() => setSelectedReceiptKeys(new Set())}>Clear selection</button>
+      </div>}
+      <div className="overflow-x-auto rounded-xl border border-brand-200/80 dark:border-gray-700">
+        <table className="w-full text-sm">
+          <thead>
+            <tr className="text-left border-b border-brand-200 dark:border-gray-600 bg-brand-50/40 dark:bg-gray-800/60">
+              {['Select', 'Tracking', 'Item', 'Quantity', 'Unit price', 'Total', 'Reward', 'Receipt / group order', 'Status', 'Dates', 'Delivery / notes', 'Details', 'Link'].map((label) => (
+                <th key={label} className="py-2 px-3 font-medium text-ink-muted whitespace-nowrap">{label}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {unknownReceipts.map((receipt, index) => (
+              <tr key={`${receipt.receipt_id}:${receipt.tracking_number}:${index}`} className="border-b border-brand-100 dark:border-gray-700 last:border-0 text-ink dark:text-gray-100">
+                <td className="py-2 px-3 align-top">
+                  <input type="checkbox" aria-label={`Select receipt ${receipt.receipt_id || receipt.description || index + 1}`}
+                    checked={!!receipt.receipt_key && selectedReceiptKeys.has(receipt.receipt_key)}
+                    disabled={applying || !receipt.receipt_key || receipt.linkable === false}
+                    onChange={e => {
+                      const key = receipt.receipt_key
+                      const checked = e.target.checked
+                      if (!key) return
+                      setSelectedReceiptKeys(previous => {
+                        const next = new Set(previous)
+                        if (checked) next.add(key)
+                        else next.delete(key)
+                        return next
+                      })
+                    }} />
+                </td>
+                <td className="py-2 px-3 align-top font-mono text-xs">
+                  {(receipt.tracking_numbers?.length ? receipt.tracking_numbers : [receipt.tracking_number]).map((tn) => <div key={tn}>{tn}</div>)}
+                </td>
+                <td className="py-2 px-3 align-top min-w-[12rem]">{receipt.description || '—'}{receipt.receipt_upc && <div className="text-xs text-ink-muted">UPC: {receipt.receipt_upc}</div>}</td>
+                <td className="py-2 px-3 align-top tabular-nums">{receipt.quantity ?? '—'}</td>
+                <td className="py-2 px-3 align-top tabular-nums whitespace-nowrap">{fmtMoney(receipt.received_price)}</td>
+                <td className="py-2 px-3 align-top tabular-nums whitespace-nowrap">{fmtMoney(receipt.received_ext_total)}</td>
+                <td className="py-2 px-3 align-top tabular-nums whitespace-nowrap">{fmtMoney(receipt.reward)}</td>
+                <td className="py-2 px-3 align-top text-xs">
+                  <div>Receipt: {receipt.receipt_id || '—'}</div>
+                  <div>Group order: {receipt.bg_order_id || '—'}</div>
+                </td>
+                <td className="py-2 px-3 align-top">{receipt.received_status || '—'}</td>
+                <td className="py-2 px-3 align-top text-xs min-w-[10rem]">
+                  <div>Created: {receipt.created_dt || '—'}</div>
+                  <div>Scanned: {receipt.scanned_at || '—'}</div>
+                </td>
+                <td className="py-2 px-3 align-top min-w-[10rem] whitespace-pre-wrap">
+                  <div>{receipt.delivery || '—'}</div>
+                  {receipt.note && <div className="mt-1">{receipt.note}</div>}
+                </td>
+                <td className="py-2 px-3 align-top">
+                  {receipt.has_source_data && receipt.receipt_key ? (
+                    <DiagnosticPanel key={diagnostics + receipt.receipt_key} label="All receipt details" fixedLabel
+                      path={`${diagnostics}&part=receipt&key=${encodeURIComponent(receipt.receipt_key)}`} />
+                  ) : '—'}
+                </td>
+                <td className="py-2 px-3 align-top">
+                  <button type="button" disabled={applying || !receipt.receipt_key || receipt.linkable === false} onClick={() => setLinkReceipts([receipt])} className="text-brand-600 hover:underline text-sm whitespace-nowrap disabled:opacity-50">Link to order item</button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </details>
+  )
+})
+
+const ReceivingGroupSection = memo(function ReceivingGroupSection({
   session,
   highlighted,
   edits,
-  setEdits,
+  updateEdits,
   appliedIds,
-  setAppliedIds,
+  updateApplied,
   onSessionChange,
   onBusyChange,
 }: {
   session: ReceivingSession
   onBusyChange: (groupId: number, busy: boolean) => void
-  onSessionChange: (session: ReceivingSession, rematched?: boolean) => void
+  onSessionChange: (previous: ReceivingSession, next: ReceivingSession, rematched?: boolean) => void
   highlighted: boolean
   edits: Record<string, RowEdit>
-  setEdits: React.Dispatch<React.SetStateAction<Record<string, RowEdit>>>
+  updateEdits: (id: number, updater: EditUpdater) => void
   appliedIds: Set<string>
-  setAppliedIds: React.Dispatch<React.SetStateAction<Set<string>>>
+  updateApplied: (id: number, updater: AppliedUpdater) => void
 }) {
   const [linkReceipts, setLinkReceipts] = useState<ReceivingUnknownReceipt[] | null>(null)
   const [matchingDamage, setMatchingDamage] = useState<ReceivingDamagedItem | null>(null)
@@ -185,7 +451,6 @@ function ReceivingGroupSection({
   const [applying, setApplying] = useState(false)
   const [applyError, setApplyError] = useState<string | null>(null)
   const [showExtra, setShowExtra] = useState(false)
-  const [showCsv, setShowCsv] = useState(false)
   const [collapsed, setCollapsed] = useState(false)
   const receivingRemainders = useRef<{
     session: ReceivingSession
@@ -198,8 +463,8 @@ function ReceivingGroupSection({
   }, [applying, linkReceipts, matchingDamage, session.buying_group_id, onBusyChange])
 
   const matches = session.matches ?? []
-  const receivableMatches = matches.filter((m) => m.match_kind !== 'not_received')
-  const splitOffCount = matches.filter((m) => m.match_kind === 'not_received').length
+  const receivableMatches = useMemo(() => matches.filter(m => m.match_kind !== 'not_received'), [matches])
+  const splitOffCount = matches.length - receivableMatches.length
   const remainingToApply = useMemo(
     () => receivableMatches.filter((m) => !appliedIds.has(rowKey(m))).length,
     [receivableMatches, appliedIds]
@@ -225,10 +490,24 @@ function ReceivingGroupSection({
     [matches, appliedIds]
   )
 
-  const setRow = (key: string, patch: Partial<RowEdit>) => {
-    setEdits((prev) => {
+  const groupId = session.buying_group_id
+  const unlink = useCallback(async (receiptKey: string) => {
+    setApplying(true)
+    setApplyError(null)
+    try {
+      const next = await api.post<ReceivingSession>('/buying-groups/receiving-review/unlink', {
+        buying_group_id: session.buying_group_id, receipt_key: receiptKey,
+      })
+      onSessionChange(session, next)
+    } catch (e) { setApplyError(e instanceof Error ? e.message : 'Could not unlink receipt') }
+    finally { setApplying(false) }
+  }, [session, onSessionChange])
+
+  const setRow = useCallback((match: ReceivingMatch, patch: Partial<RowEdit>) => {
+    const key = rowKey(match)
+    updateEdits(groupId, (prev) => {
       const next = { ...prev, [key]: { ...prev[key], ...patch } }
-      const receiptKey = matches.find(m => rowKey(m) === key)?.manual_receipt_key
+      const receiptKey = match.manual_receipt_key
       if (receiptKey && patch.selected !== undefined) {
         for (const m of matches.filter(m => m.manual_receipt_key === receiptKey)) {
           const sibling = rowKey(m)
@@ -237,10 +516,10 @@ function ReceivingGroupSection({
       }
       return next
     })
-  }
+  }, [groupId, matches, updateEdits])
 
   const selectAll = (selected: boolean) => {
-    setEdits((prev) => {
+    updateEdits(groupId, (prev) => {
       const next = { ...prev }
       for (const m of matches) {
         if (m.match_kind === 'not_received') continue
@@ -356,7 +635,7 @@ function ReceivingGroupSection({
       }
       receivingRemainders.current = { session, lines }
 
-      setAppliedIds((prev) => {
+      updateApplied(groupId, (prev) => {
         const next = new Set(prev)
         for (const key of appliedKeys) next.add(key)
         for (const m of matches) {
@@ -382,14 +661,13 @@ function ReceivingGroupSection({
     }
   }
 
-  const allApplied =
-    receivableMatches.length > 0 && receivableMatches.every((m) => appliedIds.has(rowKey(m)))
-  const unmatched = session.unmatched ?? []
+  const allApplied = receivableMatches.length > 0 && remainingToApply === 0
+  const revision = session.rematched_at || session.created_at || ''
+  const diagnostics = `/buying-groups/receiving-review/${groupId}/diagnostics?revision=${encodeURIComponent(revision)}`
   const unknownReceipts = session.unknown_receipts ?? []
   const damagedItems = session.damaged_items ?? []
   const buyingGroupReturns = session.buyinggroup_returns === true
-  const selectedReceipts = unknownReceipts.filter(receipt => receipt.receipt_key &&
-    selectedReceiptKeys.has(receipt.receipt_key) && receipt.linkable !== false)
+
 
   return (
     <section
@@ -437,7 +715,7 @@ function ReceivingGroupSection({
 
       {linkReceipts && <ReceiptLinkDialog<ReceivingSession>
         receipts={linkReceipts} groupId={session.buying_group_id}
-        onLinked={next => { setSelectedReceiptKeys(new Set()); onSessionChange(next) }}
+        onLinked={next => { setSelectedReceiptKeys(new Set()); onSessionChange(session, next) }}
         onClose={() => setLinkReceipts(null)}
       />}
       {matchingDamage && <ReceiptLinkDialog<ReceivingSession>
@@ -451,7 +729,7 @@ function ReceivingGroupSection({
           description: matchingDamage.description,
           quantity: 1,
         }]}
-        onLinked={next => { setDamageApplied(true); onSessionChange(next, true) }}
+        onLinked={next => { setDamageApplied(true); onSessionChange(session, next, true) }}
         onClose={() => setMatchingDamage(null)}
       />}
       {!collapsed && (
@@ -539,139 +817,10 @@ function ReceivingGroupSection({
                     </tr>
                   </thead>
                   <tbody>
-                    {matches.map((m) => {
+                    {matches.map(m => {
                       const key = rowKey(m)
-                      const edit = edits[key]
-                      const applied = appliedIds.has(key)
-                      const isNotReceived = m.match_kind === 'not_received'
-                      const rowClass = applied
-                        ? 'bg-emerald-50/50 dark:bg-emerald-900/15 opacity-60'
-                        : isNotReceived
-                          ? 'bg-slate-50/80 dark:bg-gray-800/40'
-                          : m.amount_discrepancy
-                            ? 'bg-amber-50/80 dark:bg-amber-900/25'
-                            : ''
-                      return (
-                        <tr
-                          key={key}
-                          className={`border-b border-brand-100 dark:border-gray-700 last:border-0 ${rowClass}`}
-                        >
-                          <td className="py-2 px-2 align-top">
-                            {isNotReceived ? (
-                              <span className="text-ink-muted text-xs">—</span>
-                            ) : (
-                              <input
-                                type="checkbox"
-                                checked={!!edit?.selected && !applied}
-                                disabled={applied}
-                                onChange={(e) => setRow(key, { selected: e.target.checked })}
-                                aria-label={`Select item ${m.description || m.item_id}`}
-                              />
-                            )}
-                          </td>
-                          <td className="py-2 px-2 align-top">
-                            <Link
-                              to={`/?q=${encodeURIComponent(m.store_order_number || String(m.order_id))}`}
-                              className="text-brand-600 dark:text-brand-400 hover:underline font-mono text-xs"
-                            >
-                              {m.store_order_number || `Order ${m.order_id}`}
-                            </Link>
-                          </td>
-                          <td className="py-2 px-2 align-top text-ink">
-                            <div>
-                              {m.quantity}× {m.description || '—'}
-                              {m.receipt_upc && <div className="text-xs text-ink-muted">Receipt UPC: {m.receipt_upc}</div>}
-                            </div>
-                            {isNotReceived ? (
-                              <div className="text-xs text-ink-muted mt-0.5">
-                                Not received — remainder keeps tracking and becomes needs review after apply
-                              </div>
-                            ) : (
-                              <>
-                                {m.update_receipt_only && (
-                                  <div className="text-xs text-ink-muted mt-0.5">
-                                    Preserve current status — update receipt details
-                                  </div>
-                                )}
-                                {m.manual_receipt_key && !applied && <div className="mt-1 text-xs">
-                                  <span>Manually linked · </span>
-                                  <button type="button" disabled={applying} className="text-brand-600 hover:underline" onClick={async () => {
-                                    setApplying(true)
-                                    setApplyError(null)
-                                    try {
-                                      const next = await api.post<ReceivingSession>('/buying-groups/receiving-review/unlink', {
-                                        buying_group_id: session.buying_group_id, receipt_key: m.manual_receipt_key,
-                                      })
-                                      onSessionChange(next)
-                                    } catch (e) { setApplyError(e instanceof Error ? e.message : 'Could not unlink receipt') }
-                                    finally { setApplying(false) }
-                                  }}>Unlink</button>
-                                </div>}
-                                {applied && (
-                                  <div className="text-xs text-emerald-700 dark:text-emerald-400 mt-0.5">
-                                    Applied
-                                  </div>
-                                )}
-                              </>
-                            )}
-                          </td>
-                          <td className="py-2 px-2 align-top font-mono text-xs text-ink">{m.tracking_number}</td>
-                          <td className="py-2 px-2 align-top text-right tabular-nums text-ink">
-                            {fmtMoney(m.expected_amount)}
-                          </td>
-                          <td className="py-2 px-2 align-top text-right tabular-nums text-ink">
-                            {isNotReceived ? '—' : fmtMoney(m.received_ext_total)}
-                          </td>
-                          <td className="py-2 px-2 align-top text-right tabular-nums text-ink">
-                            {isNotReceived ? '—' : fmtMoney(m.reward ?? m.confirmed_reward)}
-                          </td>
-                          <td className="py-2 px-2 align-top">
-                            {isNotReceived ? (
-                              <span className="text-ink-muted">—</span>
-                            ) : (
-                              <input
-                                type="text"
-                                value={edit?.receipt_id ?? ''}
-                                disabled={applied || !!m.manual_receipt_key}
-                                onChange={(e) => setRow(key, { receipt_id: e.target.value })}
-                                className="w-full min-w-[7rem] h-8 rounded border border-brand-200 dark:border-gray-600 px-2 py-1 text-sm bg-white dark:bg-gray-700 disabled:opacity-60"
-                                aria-label="Receipt ID"
-                              />
-                            )}
-                          </td>
-                          <td className="py-2 px-2 align-top">
-                            {isNotReceived ? (
-                              <span className="text-ink-muted">—</span>
-                            ) : (
-                              <input
-                                type="date"
-                                value={edit?.scanned_date ?? ''}
-                                disabled={applied}
-                                onChange={(e) => setRow(key, { scanned_date: e.target.value })}
-                                className="h-8 rounded border border-brand-200 dark:border-gray-600 px-2 py-1 text-sm bg-white dark:bg-gray-700 disabled:opacity-60"
-                                aria-label="Scan date"
-                              />
-                            )}
-                          </td>
-                          <td className="py-2 px-2 align-top">
-                            {m.tracking_reward_adjusted_price != null ? (
-                              <span className="text-xs text-ink">Separate tracking reward from payout</span>
-                            ) : !isNotReceived && m.amount_discrepancy && m.received_ext_total != null ? (
-                              <label className="inline-flex items-center gap-1.5 text-xs text-ink">
-                                <input
-                                  type="checkbox"
-                                  checked={!!edit?.use_received_total}
-                                  disabled={applied}
-                                  onChange={(e) => setRow(key, { use_received_total: e.target.checked })}
-                                />
-                                <span>Use received</span>
-                              </label>
-                            ) : (
-                              <span className="text-ink-muted">—</span>
-                            )}
-                          </td>
-                        </tr>
-                      )
+                      return <MatchRow key={key} m={m} edit={edits[key]} applied={appliedIds.has(key)}
+                        applying={applying} setRow={setRow} unlink={unlink} />
                     })}
                   </tbody>
                 </table>
@@ -680,127 +829,32 @@ function ReceivingGroupSection({
           )}
 
           {unknownReceipts.length > 0 && (
-            <details className="mb-6">
-              <summary className="cursor-pointer font-semibold text-ink dark:text-gray-100 mb-1">
-                Unresolved receipt items ({unknownReceipts.length} {unknownReceipts.length === 1 ? 'receipt' : 'receipts'})
-              </summary>
-              <p className="text-sm text-ink-muted dark:text-gray-400 mb-3">
-                Unmatched warehouse receipt items appear here. Confirmed items can be linked to order lines; unconfirmed items and unavailable details remain for review.
-              </p>
-              {selectedReceipts.length > 0 && <div className="flex items-center gap-3 text-sm mb-3">
-                <span aria-live="polite">{selectedReceipts.length} selected</span>
-                <button type="button" disabled={applying} className="text-brand-600 hover:underline"
-                  onClick={() => setLinkReceipts(selectedReceipts)}>Link selected receipts</button>
-                <button type="button" disabled={applying} className="text-ink-muted hover:underline"
-                  onClick={() => setSelectedReceiptKeys(new Set())}>Clear selection</button>
-              </div>}
-              <div className="overflow-x-auto rounded-xl border border-brand-200/80 dark:border-gray-700">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="text-left border-b border-brand-200 dark:border-gray-600 bg-brand-50/40 dark:bg-gray-800/60">
-                      {['Select', 'Tracking', 'Item', 'Quantity', 'Unit price', 'Total', 'Reward', 'Receipt / group order', 'Status', 'Dates', 'Delivery / notes', 'Details', 'Link'].map((label) => (
-                        <th key={label} className="py-2 px-3 font-medium text-ink-muted whitespace-nowrap">{label}</th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {unknownReceipts.map((receipt, index) => (
-                      <tr key={`${receipt.receipt_id}:${receipt.tracking_number}:${index}`} className="border-b border-brand-100 dark:border-gray-700 last:border-0 text-ink dark:text-gray-100">
-                        <td className="py-2 px-3 align-top">
-                          <input type="checkbox" aria-label={`Select receipt ${receipt.receipt_id || receipt.description || index + 1}`}
-                            checked={!!receipt.receipt_key && selectedReceiptKeys.has(receipt.receipt_key)}
-                            disabled={applying || !receipt.receipt_key || receipt.linkable === false}
-                            onChange={e => {
-                              const key = receipt.receipt_key
-                              const checked = e.target.checked
-                              if (!key) return
-                              setSelectedReceiptKeys(previous => {
-                                const next = new Set(previous)
-                                if (checked) next.add(key)
-                                else next.delete(key)
-                                return next
-                              })
-                            }} />
-                        </td>
-                        <td className="py-2 px-3 align-top font-mono text-xs">
-                          {(receipt.tracking_numbers?.length ? receipt.tracking_numbers : [receipt.tracking_number]).map((tn) => <div key={tn}>{tn}</div>)}
-                        </td>
-                        <td className="py-2 px-3 align-top min-w-[12rem]">{receipt.description || '—'}{receipt.receipt_upc && <div className="text-xs text-ink-muted">UPC: {receipt.receipt_upc}</div>}</td>
-                        <td className="py-2 px-3 align-top tabular-nums">{receipt.quantity ?? '—'}</td>
-                        <td className="py-2 px-3 align-top tabular-nums whitespace-nowrap">{fmtMoney(receipt.received_price)}</td>
-                        <td className="py-2 px-3 align-top tabular-nums whitespace-nowrap">{fmtMoney(receipt.received_ext_total)}</td>
-                        <td className="py-2 px-3 align-top tabular-nums whitespace-nowrap">{fmtMoney(receipt.reward)}</td>
-                        <td className="py-2 px-3 align-top text-xs">
-                          <div>Receipt: {receipt.receipt_id || '—'}</div>
-                          <div>Group order: {receipt.bg_order_id || '—'}</div>
-                        </td>
-                        <td className="py-2 px-3 align-top">{receipt.received_status || '—'}</td>
-                        <td className="py-2 px-3 align-top text-xs min-w-[10rem]">
-                          <div>Created: {receipt.created_dt || '—'}</div>
-                          <div>Scanned: {receipt.scanned_at || '—'}</div>
-                        </td>
-                        <td className="py-2 px-3 align-top min-w-[10rem] whitespace-pre-wrap">
-                          <div>{receipt.delivery || '—'}</div>
-                          {receipt.note && <div className="mt-1">{receipt.note}</div>}
-                        </td>
-                        <td className="py-2 px-3 align-top">
-                          {receipt.source_data && Object.keys(receipt.source_data).length > 0 ? (
-                            <details>
-                              <summary className="cursor-pointer text-brand-600 dark:text-brand-400 whitespace-nowrap">All receipt details</summary>
-                              <pre className="mt-2 text-xs whitespace-pre-wrap break-all min-w-[16rem] max-h-80 overflow-auto">{JSON.stringify(receipt.source_data, null, 2)}</pre>
-                            </details>
-                          ) : '—'}
-                        </td>
-                        <td className="py-2 px-3 align-top">
-                          <button type="button" disabled={applying || !receipt.receipt_key || receipt.linkable === false} onClick={() => setLinkReceipts([receipt])} className="text-brand-600 hover:underline text-sm whitespace-nowrap disabled:opacity-50">Link to order item</button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </details>
+            <UnresolvedReceipts unknownReceipts={unknownReceipts} applying={applying} diagnostics={diagnostics}
+              selectedReceiptKeys={selectedReceiptKeys} setSelectedReceiptKeys={setSelectedReceiptKeys}
+              setLinkReceipts={setLinkReceipts} />
           )}
 
-          {(unmatched.length > 0 || session.raw_csv) && (
+          {(session.unmatched_count > 0 || session.has_raw_csv) && (
             <div className="mb-2">
-              <button
-                type="button"
-                onClick={() => setShowExtra((v) => !v)}
-                className="text-xs text-brand-600 dark:text-brand-400 hover:underline"
-              >
+              <button type="button" aria-expanded={showExtra} onClick={() => setShowExtra(v => !v)}
+                className="text-xs text-brand-600 dark:text-brand-400 hover:underline">
                 {showExtra ? 'Hide' : 'Show'} unmatched items and API raw response
               </button>
-            </div>
-          )}
-
-          {showExtra && unmatched.length > 0 && (
-            <div className="mb-4 text-sm text-ink-muted">
-              {unmatched.length} local item(s) not matched as received.
-            </div>
-          )}
-
-          {showExtra && session.raw_csv && (
-            <div className="mb-2">
-              <button
-                type="button"
-                onClick={() => setShowCsv((v) => !v)}
-                className="text-xs text-brand-600 dark:text-brand-400 hover:underline"
-              >
-                {showCsv ? 'Hide' : 'Show'} raw API response
-              </button>
-              {showCsv && (
-                <pre className="mt-2 text-xs font-mono whitespace-pre-wrap break-all rounded-xl border border-brand-200/80 dark:border-gray-700 bg-brand-50/30 dark:bg-gray-900/40 p-3 max-h-[20rem] overflow-auto text-ink">
-                  {session.raw_csv.trim() || '(empty response body)'}
-                </pre>
-              )}
+              {showExtra && <div className="mt-2" key={diagnostics}>
+                {session.unmatched_count > 0 && <DiagnosticPanel label={`unmatched items (${session.unmatched_count})`} path={diagnostics + '&part=unmatched'} />}
+                {session.has_raw_csv && <DiagnosticPanel label="raw API response" path={diagnostics + '&part=raw'} />}
+              </div>}
             </div>
           )}
         </div>
       )}
     </section>
   )
-}
+})
+
+type EditUpdater = (prev: Record<string, RowEdit>) => Record<string, RowEdit>
+type AppliedUpdater = (prev: Set<string>) => Set<string>
+const noAppliedItems = new Set<string>()
 
 export default function ReceivingReview({ onPendingMatchesChange }: { onPendingMatchesChange: () => void }) {
   const [searchParams] = useSearchParams()
@@ -821,20 +875,59 @@ export default function ReceivingReview({ onPendingMatchesChange }: { onPendingM
   const editRevision = useRef(0)
   const inFlight = useRef(false)
   const requestVersion = useRef(0)
+  const defaultEdits = useMemo(() => sessions.map(session => buildEdits(session.matches)), [sessions])
   useEffect(() => {
-    dirtyRef.current = sessions.some(session => {
-      const defaults = buildEdits(session.matches)
+    dirtyRef.current = sessions.some((session, index) => {
+      const defaults = defaultEdits[index]
       const edits = editsByGroup[session.buying_group_id] ?? {}
       const applied = appliedByGroup[session.buying_group_id]
-      return Object.entries(defaults).some(([key, value]) =>
-        !applied?.has(key) && edits[key] && JSON.stringify(edits[key]) !== JSON.stringify(value))
+      return session.matches.some(match => {
+        const key = rowKey(match)
+        const edit = edits[key]
+        const initial = defaults[key]
+        return !applied?.has(key) && edit && (edit.selected !== initial.selected ||
+          edit.receipt_id !== initial.receipt_id || edit.scanned_date !== initial.scanned_date ||
+          edit.use_received_total !== initial.use_received_total)
+      })
     })
-  }, [sessions, editsByGroup, appliedByGroup])
+  }, [sessions, defaultEdits, editsByGroup, appliedByGroup])
   const onBusyChange = useCallback((groupId: number, busy: boolean) => {
     if (busy) editRevision.current++
     busyRef.current = { ...busyRef.current, [groupId]: busy }
     setBusyGroups(busyRef.current)
   }, [])
+
+  const updateEdits = useCallback((id: number, updater: EditUpdater) => {
+    dirtyRef.current = true
+    editRevision.current++
+    setEditsByGroup(prev => ({ ...prev, [id]: updater(prev[id]) }))
+  }, [])
+
+  const updateApplied = useCallback((id: number, updater: AppliedUpdater) => {
+    onPendingMatchesChange()
+    editRevision.current++
+    setAppliedByGroup(prev => ({ ...prev, [id]: updater(prev[id] ?? noAppliedItems) }))
+  }, [onPendingMatchesChange])
+
+  const onSessionChange = useCallback((previous: ReceivingSession, next: ReceivingSession, rematched = false) => {
+    onPendingMatchesChange()
+    editRevision.current++
+    const id = next.buying_group_id
+    setAppliedByGroup(prev => ({ ...prev, [id]: new Set() }))
+    setSessions(prev => prev.map(s => s.buying_group_id === id ? next : s))
+    setEditsByGroup(prev => {
+      const fresh = buildEdits(next.matches)
+      const old = prev[id] ?? {}
+      const previousMatches = new Map(previous.matches.map(match => [rowKey(match), match]))
+      for (const match of next.matches) {
+        const key = rowKey(match)
+        if (old[key] && (!rematched || JSON.stringify(previousMatches.get(key)) === JSON.stringify(match))) {
+          fresh[key] = old[key]
+        }
+      }
+      return { ...prev, [id]: fresh }
+    })
+  }, [onPendingMatchesChange])
 
   const loadSessions = useCallback(async (background = false, force = false) => {
     if (inFlight.current) return
@@ -977,47 +1070,12 @@ export default function ReceivingReview({ onPendingMatchesChange }: { onPendingM
             <ReceivingGroupSection
               onBusyChange={onBusyChange}
               session={session}
-              onSessionChange={(next, rematched) => {
-                onPendingMatchesChange()
-                editRevision.current++
-                setAppliedByGroup(prev => ({ ...prev, [next.buying_group_id]: new Set() }))
-                setSessions(prev => prev.map(s => s.buying_group_id === next.buying_group_id ? next : s))
-                setEditsByGroup(prev => {
-                  const fresh = buildEdits(next.matches)
-                  const old = prev[next.buying_group_id] ?? {}
-                  const previousMatches = new Map(session.matches.map(match => [rowKey(match), match]))
-                  for (const match of next.matches) {
-                    const key = rowKey(match)
-                    if (old[key] && (!rematched || JSON.stringify(previousMatches.get(key)) === JSON.stringify(match))) {
-                      fresh[key] = old[key]
-                    }
-                  }
-                  return { ...prev, [next.buying_group_id]: fresh }
-                })
-              }}
+              onSessionChange={onSessionChange}
               highlighted={flashGroupId === session.buying_group_id}
-              edits={editsByGroup[session.buying_group_id] ?? {}}
-              setEdits={(updater) => {
-                dirtyRef.current = true
-                editRevision.current++
-                setEditsByGroup((prev) => {
-                  const current = prev[session.buying_group_id] ?? {}
-                  const nextEdits =
-                    typeof updater === 'function' ? updater(current) : updater
-                  return { ...prev, [session.buying_group_id]: nextEdits }
-                })
-              }}
-              appliedIds={appliedByGroup[session.buying_group_id] ?? new Set()}
-              setAppliedIds={(updater) => {
-                onPendingMatchesChange()
-                editRevision.current++
-                setAppliedByGroup((prev) => {
-                  const current = prev[session.buying_group_id] ?? new Set<string>()
-                  const nextApplied =
-                    typeof updater === 'function' ? updater(current) : updater
-                  return { ...prev, [session.buying_group_id]: nextApplied }
-                })
-              }}
+              edits={editsByGroup[session.buying_group_id]}
+              updateEdits={updateEdits}
+              appliedIds={appliedByGroup[session.buying_group_id] ?? noAppliedItems}
+              updateApplied={updateApplied}
             />
           </div>
         ))

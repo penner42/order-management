@@ -607,7 +607,7 @@ test('unknown receipts are visible within each buying group, including groups wi
           received_price: '25.00', received_ext_total: '50.00', reward: '7.25', received_status: 'Received',
           created_dt: '2026-10-15', scanned_at: '2026-10-15T12:00:00Z',
           delivery: 'Main warehouse', note: 'Box needs review',
-          source_data: { sku: 'HEADPHONE-SKU', warehouse_item_id: 'warehouse-123' },
+          receipt_key: 'alpha', has_source_data: true,
         }],
       },
       {
@@ -616,6 +616,12 @@ test('unknown receipts are visible within each buying group, including groups wi
       },
     ],
   }))
+  let detailsRequests = 0
+  await app.route('**/api/buying-groups/receiving-review/901/diagnostics?*', route => {
+    detailsRequests++
+    expect(new URL(route.request().url()).searchParams.get('key')).toBe('alpha')
+    return route.fulfill({ json: { sku: 'HEADPHONE-SKU', warehouse_item_id: 'warehouse-123' } })
+  })
   await app.goto('/receiving-review')
   const alpha = app.locator('section').filter({ hasText: 'Warehouse Alpha' })
   const beta = app.locator('section').filter({ hasText: 'Warehouse Beta' })
@@ -627,8 +633,10 @@ test('unknown receipts are visible within each buying group, including groups wi
   }
   await expect(alpha.getByText('UNKNOWN-BETA', { exact: true })).toHaveCount(0)
   await expect(beta.getByText('UNKNOWN-BETA', { exact: true })).toBeVisible()
+  expect(detailsRequests).toBe(0)
   await alpha.getByText('All receipt details', { exact: true }).click()
   await expect(alpha.locator('pre')).toContainText('HEADPHONE-SKU')
+  expect(detailsRequests).toBe(1)
   await expect(alpha.locator('pre')).toContainText('warehouse-123')
   await expect(app.getByRole('button', { name: /Apply \d+ selected/ })).toHaveCount(0)
   await app.reload()

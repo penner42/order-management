@@ -323,11 +323,16 @@ def refresh_manual_assignments(db: Session, group_id: int, previous: dict) -> tu
     for match in previous.get("matches", []):
         if match.get("manual_receipt"):
             groups.setdefault(match["manual_receipt_key"], []).append(match)
+    if not groups:
+        return [], []
+    item_ids = {m["item_id"] for matches in groups.values() for m in matches}
+    current = {i.id: i for i in db.query(Item).filter(Item.id.in_(item_ids)).options(
+        joinedload(Item.order), selectinload(Item.payment_line_items))}
     valid, released = [], []
     for key, matches in groups.items():
         receipt = matches[0]["manual_receipt"]
         ids = {m["item_id"] for m in matches}
-        items = db.query(Item).filter(Item.id.in_(ids)).order_by(Item.id).all()
+        items = [current[i] for i in sorted(ids) if i in current]
         qty = receipt.get("quantity") or sum(m["quantity"] for m in matches)
         try:
             if len(items) != len(ids) or any(i.order.buying_group_id != group_id for i in items):

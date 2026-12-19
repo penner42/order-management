@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from fastapi import HTTPException
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy.orm import Session, defer, joinedload, selectinload
 
 from app.models import (
     BuyingGroup,
@@ -44,6 +44,7 @@ from app.utils.buying_group_apis.submit_tracking import (
 from app.utils.dates import to_date_only
 from app.utils.receipt_upc import receipt_upc, absorb_upc
 from app.utils.receiving_cache import ReceiptSource, fetch_receipt_source, provider_identity
+from app.utils.receiving_review_state import ReviewInputs, review_signatures, reward_signatures
 from app.utils.receiving_links import (
     applied_receipt_pairs, manual_source_receipts, match_includes_receipt, receipt_is_applied, receipt_key, with_receipt_keys,
     apply_damage_match, pending_row, refresh_manual_assignments,
@@ -157,6 +158,7 @@ class CheckReceivingResult:
     matches: list[ReceivingMatch] = field(default_factory=list)
     retry_after: int | None = None
     browser_sign_in_required: bool = False
+    review_inputs: ReviewInputs | None = field(default=None, repr=False)
 
 
 def _money(value: Decimal | float | int | None) -> Decimal | None:
@@ -307,7 +309,10 @@ def _receipt_details(row: Any) -> dict[str, Any]:
     return json.loads(json.dumps(asdict(row), default=str))
 
 
-def save_receiving_review_pending(db: Session, payload: dict[str, Any], *, commit: bool = True) -> int:
+def save_receiving_review_pending(
+    db: Session, payload: dict[str, Any], *, commit: bool = True,
+    review_inputs: ReviewInputs | None = None,
+) -> int:
     """Upsert or clear pending review for one buying group. Returns actionable match count."""
     buying_group_id = int(payload["buying_group_id"])
     group = db.query(BuyingGroup).filter_by(id=buying_group_id).with_for_update().one()
@@ -339,7 +344,11 @@ def save_receiving_review_pending(db: Session, payload: dict[str, Any], *, commi
     is_buyinggroup = framework == "buyinggroup"
     is_dnr = framework == "dealandrunner"
     count = actionable_count_from_payload(payload)
-    known_trackings = _known_shipment_trackings(db) if not (is_buyinggroup or is_dnr) else set()
+    known_trackings = review_inputs
+    if is_buyinggroup or is_dnr:
+        known_trackings = None
+    elif known_trackings is None:
+        known_trackings = _known_shipment_trackings(db)
     accounted_dnr_keys = set(payload.pop("_accounted_dnr_receipt_keys", [])) if is_dnr else set()
     current_unknown_keys = {receipt_key(r) for r in payload.get("unknown_receipts", [])}
     accounted_dnr_keys.difference_update(current_unknown_keys)
@@ -375,25 +384,17 @@ def save_receiving_review_pending(db: Session, payload: dict[str, Any], *, commi
     if not _has_receiving_review(payload, count):
         if existing is not None:
             db.delete(existing)
-        if commit:
-            db.commit()
-        else:
-            db.flush()
-        return 0
-    now = datetime.now(timezone.utc)
-    if existing is not None:
+        existing = None
+    else:
+        if existing is None:
+            existing = ReceivingReviewPending(buying_group_id=buying_group_id)
+            db.add(existing)
         existing.payload = payload
         existing.matched_count = count
-        existing.updated_at = now
-    else:
-        db.add(
-            ReceivingReviewPending(
-                buying_group_id=buying_group_id,
-                payload=payload,
-                matched_count=count,
-                updated_at=now,
-            )
-        )
+        existing.updated_at = datetime.now(timezone.utc)
+    if review_inputs is not None:
+        cache = db.get(ReceivingReceiptCache, buying_group_id, options=[defer(ReceivingReceiptCache.payload)])
+        cache.review_state = review_inputs.state(cache, existing)
     if commit:
         db.commit()
     else:
@@ -404,7 +405,7 @@ def save_receiving_review_pending(db: Session, payload: dict[str, Any], *, commi
 def list_receiving_review_pending_payloads(db: Session) -> list[dict[str, Any]]:
     # Lock groups in a stable order before reading caches or pending assignments.
     from sqlalchemy import or_
-    groups = (db.query(BuyingGroup)
+    groups = (db.query(BuyingGroup).populate_existing()
               .outerjoin(ReceivingReceiptCache, ReceivingReceiptCache.buying_group_id == BuyingGroup.id)
               .outerjoin(ReceivingReviewPending, ReceivingReviewPending.buying_group_id == BuyingGroup.id)
               .filter(or_(ReceivingReceiptCache.buying_group_id.isnot(None),
@@ -415,25 +416,43 @@ def list_receiving_review_pending_payloads(db: Session) -> list[dict[str, Any]]:
         "bfmr": _check_receiving_bfmr, "usabg": _check_receiving_usabg,
         "dealandrunner": _check_receiving_dealandrunner,
     }
+    if not groups:
+        db.commit()
+        return []
+    ids = [g.id for g in groups]
+    caches = {c.buying_group_id: c for c in db.query(ReceivingReceiptCache).populate_existing()
+              .options(defer(ReceivingReceiptCache.payload)).filter(ReceivingReceiptCache.buying_group_id.in_(ids))}
+    pending = {r.buying_group_id: r for r in db.query(ReceivingReviewPending).populate_existing()
+               .filter(ReceivingReviewPending.buying_group_id.in_(ids))}
+    active = [g for g in groups if g.id in caches and caches[g.id].provider_identity == provider_identity(g)]
+    signatures = review_signatures(db, active)
+    rewards = reward_signatures(db, [g.id for g in active if (g.api_framework or "").strip().casefold() == "buyinggroup"])
+    return_ids = {key for g in active for key in (caches[g.id].review_state or {}).get("returns", {})}
+    applied_returns = _matched_return_ids(db, return_ids)
+    known = None
     out = []
     for group in groups:
-        cache = db.query(ReceivingReceiptCache).populate_existing().filter_by(buying_group_id=group.id).first()
-        row = db.query(ReceivingReviewPending).populate_existing().filter_by(buying_group_id=group.id).first()
+        cache = caches.get(group.id)
+        row = pending.get(group.id)
         if cache is not None:
             # Never show warehouse data belonging to a previous account/provider.
-            if cache.provider_identity != provider_identity(group):
+            if group.id not in signatures:
                 continue
-            if cache.payload.get("version") == 1:
-                matcher = matchers.get((group.api_framework or "").strip().casefold())
-                if matcher:
-                    result = matcher(db, group=group, group_name=group.name, source=ReceiptSource(cache.payload))
-                    if result.error:
-                        raise ValueError(result.error)
-                    payload = result.session_payload
-                    payload["created_at"] = cache.fetched_at.isoformat()
-                    payload["rematched_at"] = datetime.now(timezone.utc).isoformat()
-                    save_receiving_review_pending(db, payload, commit=False)
-                    row = db.get(ReceivingReviewPending, group.id)
+            framework = (group.api_framework or "").strip().casefold()
+            matcher = matchers.get(framework)
+            if framework != "buyinggroup" and known is None:
+                known = _known_shipment_trackings(db)
+            inputs = ReviewInputs(signatures[group.id], known or set(), rewards.get(group.id))
+            if matcher and not inputs.unchanged(cache, row, applied_returns) and cache.payload.get("version") == 1:
+                result = matcher(db, group=group, group_name=group.name, source=ReceiptSource(cache.payload),
+                                 review_inputs=inputs)
+                if result.error:
+                    raise ValueError(result.error)
+                payload = result.session_payload
+                payload["created_at"] = cache.fetched_at.isoformat()
+                payload["rematched_at"] = datetime.now(timezone.utc).isoformat()
+                save_receiving_review_pending(db, payload, commit=False, review_inputs=inputs)
+                row = db.get(ReceivingReviewPending, group.id)
         if row is not None and isinstance(row.payload, dict):
             payload = row.payload
             if _has_receiving_review(payload, actionable_count_from_payload(payload)):
@@ -1785,7 +1804,7 @@ def _soft_assign_orphan_dnr_lots(
     return assignment
 
 
-def _tracking_numbers_for_item(db: Session, item: Item) -> list[str]:
+def _tracking_numbers_for_item(item: Item) -> list[str]:
     """All distinct tracking numbers linked to an item (not just the first).
 
     Includes Walmart / Warehouse tracking aliases stored on shipment notes.
@@ -1814,19 +1833,6 @@ def _tracking_numbers_for_item(db: Session, item: Item) -> list[str]:
             _add(si.shipment.tracking_number)
             _add_notes(si.shipment.notes)
 
-    if out:
-        return out
-
-    # Fallback when the relationship was empty/stale.
-    rows = (
-        db.query(Shipment.tracking_number, Shipment.notes)
-        .join(ShipmentItem, ShipmentItem.shipment_id == Shipment.id)
-        .filter(ShipmentItem.item_id == item.id)
-        .all()
-    )
-    for tracking_raw, notes in rows:
-        _add(tracking_raw)
-        _add_notes(notes)
     return out
 
 
@@ -1843,7 +1849,7 @@ def _collect_items_with_trackings(
     TN1 must not match an item whose shipments are only TN2 (all frameworks).
     """
     items = (
-        db.query(Item)
+        db.query(Item).populate_existing()
         .join(Order, Order.id == Item.order_id)
         .filter(Item.status.in_(statuses))
         .filter(Order.buying_group_id == buying_group_id)
@@ -1863,7 +1869,7 @@ def _collect_items_with_trackings(
         order = item.order
         if not order:
             continue
-        trackings = _tracking_numbers_for_item(db, item)
+        trackings = _tracking_numbers_for_item(item)
         if not trackings:
             continue
         if (
@@ -2052,8 +2058,14 @@ def check_receiving_for_group(
             matched_ids = _matched_return_ids(db, prior_returns, group_id=buying_group_id)
             source.payload["matched_returns"] = [record for key, record in prior_returns.items() if key in matched_ids]
         inputs = cache.payload if newer_cache else source.payload
-        result = matchers[framework](db, group=group, group_name=group.name, source=ReceiptSource(inputs))
+        # Capture local inputs before matching. A concurrent edit must invalidate
+        # the saved result on the next read, even if it arrives before publication.
+        review = ReviewInputs(review_signatures(db, [group])[group.id],
+                              set() if framework == "buyinggroup" else _known_shipment_trackings(db))
+        result = matchers[framework](db, group=group, group_name=group.name, source=ReceiptSource(inputs),
+                                     review_inputs=review)
         if not result.error and result.session_payload is not None:
+            result.review_inputs = review
             if newer_cache:
                 result.session_payload["created_at"] = cache.fetched_at.isoformat()
                 return result
@@ -2092,6 +2104,7 @@ def _check_receiving_usabg(
     group: BuyingGroup,
     group_name: str,
     source: ReceiptSource | None = None,
+    review_inputs: ReviewInputs | None = None,
 ) -> CheckReceivingResult:
     source = source or ReceiptSource()
     buying_group_id = int(group.id)
@@ -2111,7 +2124,7 @@ def _check_receiving_usabg(
     username = str(group.api_username or "").strip()
     password = str(group.api_password or "")
     base_url = (group.base_url or "").strip() or None
-    cached_details = _load_usabg_po_detail_cache(db, buying_group_id)
+    cached_details = {} if source.cached else _load_usabg_po_detail_cache(db, buying_group_id)
 
     try:
         fetched = source.request("rows", usabg_api.list_received_po_rows,
@@ -2222,7 +2235,7 @@ def _check_receiving_usabg(
 
     matches = _exclude_claimed_receipt_updates(matches, scanned_pending)
 
-    known_trackings = _known_shipment_trackings(db)
+    known_trackings = review_inputs if review_inputs is not None else _known_shipment_trackings(db)
     unknown_receipts: list[dict[str, Any]] = []
     orphan_seen: set[int] = set()
     for row in receipts:
@@ -2373,13 +2386,17 @@ def _check_receiving_usabg(
     )
 
 
-def _matched_return_ids(db: Session, ids, *, group_id: int | None = None) -> set[str]:
+def _matched_return_ids(db: Session, ids, *, group_id: int | None = None,
+                        review_inputs: ReviewInputs | None = None) -> set[str]:
     if not ids:
         return set()
     query = db.query(Item.receiving_return_id).filter(Item.receiving_return_id.in_(list(ids)))
     if group_id is not None:
         query = query.join(Order).filter(Order.buying_group_id == group_id)
-    return {return_id for (return_id,) in query}
+    matched = {return_id for (return_id,) in query}
+    if review_inputs is not None:
+        review_inputs.returns.update({key: key in matched for key in ids})
+    return matched
 
 
 def _cached_warehouse_returns(source: ReceiptSource, key: str) -> tuple[list[dict], bool]:
@@ -2392,9 +2409,9 @@ def _cached_warehouse_returns(source: ReceiptSource, key: str) -> tuple[list[dic
         return [], True
 
 
-def _warehouse_return_review(db: Session, source: ReceiptSource, key: str) -> dict[str, Any]:
+def _warehouse_return_review(db: Session, source: ReceiptSource, key: str, review_inputs=None) -> dict[str, Any]:
     items, error = _cached_warehouse_returns(source, key)
-    applied = _matched_return_ids(db, [item["warehouse_id"] for item in items])
+    applied = _matched_return_ids(db, [item["warehouse_id"] for item in items], review_inputs=review_inputs)
     review = {"damaged_items": [item for item in items if item["warehouse_id"] not in applied]}
     if error:
         review["damaged_items_error"] = True
@@ -2467,6 +2484,7 @@ def _check_receiving_dealandrunner(
     group: BuyingGroup,
     group_name: str,
     source: ReceiptSource | None = None,
+    review_inputs: ReviewInputs | None = None,
 ) -> CheckReceivingResult:
     source = source or ReceiptSource()
     buying_group_id = int(group.id)
@@ -2502,7 +2520,7 @@ def _check_receiving_dealandrunner(
         )
 
     receipts = _receipts_since_first_order(db, fetched.rows, date_field="timestamp")
-    damage_review = _warehouse_return_review(db, source, "damaged")
+    damage_review = _warehouse_return_review(db, source, "damaged", review_inputs)
     lots = _dnr_lots_from_receipts(receipts)
     lots_by_tn: dict[str, list[dict[str, Any]]] = {}
     supply_by_tn: dict[str, int] = {}
@@ -2583,7 +2601,7 @@ def _check_receiving_dealandrunner(
 
     # Soft-match: orphan non-carrier warehouse TNs → unmatched Walmart items by
     # name+price (D&R store-LPN scans that never match submitted order ids).
-    known_trackings = _known_shipment_trackings(db)
+    known_trackings = review_inputs if review_inputs is not None else _known_shipment_trackings(db)
     received_item_ids = {
         m.item_id for m in matches if m.match_kind == MATCH_KIND_RECEIVED
     }
@@ -2863,6 +2881,7 @@ def _check_receiving_parsefile(
     group: BuyingGroup,
     group_name: str,
     source: ReceiptSource | None = None,
+    review_inputs: ReviewInputs | None = None,
 ) -> CheckReceivingResult:
     source = source or ReceiptSource()
     buying_group_id = int(group.id)
@@ -3017,7 +3036,7 @@ def _check_receiving_parsefile(
 
     matches = _exclude_claimed_receipt_updates(matches, scanned_pending)
 
-    known_trackings = _known_shipment_trackings(db)
+    known_trackings = review_inputs if review_inputs is not None else _known_shipment_trackings(db)
     unknown_receipts: list[dict[str, Any]] = []
     orphan_seen: set[int] = set()
     for row in received_rows:
@@ -3161,6 +3180,7 @@ def _check_receiving_buyinggroup(
     group: BuyingGroup,
     group_name: str,
     source: ReceiptSource | None = None,
+    review_inputs: ReviewInputs | None = None,
 ) -> CheckReceivingResult:
     source = source or ReceiptSource()
     buying_group_id = int(group.id)
@@ -3197,7 +3217,7 @@ def _check_receiving_buyinggroup(
 
     returns, return_error = _cached_warehouse_returns(source, "returns")
     open_returns = [record for record in returns if record.get("is_open") is not False]
-    applied = _matched_return_ids(db, [record["warehouse_id"] for record in open_returns])
+    applied = _matched_return_ids(db, [record["warehouse_id"] for record in open_returns], review_inputs=review_inputs)
     return_review = {"damaged_items": [record for record in open_returns if record["warehouse_id"] not in applied],
                      "buyinggroup_returns": True}
     if return_error:
@@ -3225,6 +3245,9 @@ def _check_receiving_buyinggroup(
         credits = {}
     observed_at = datetime.fromisoformat(source.payload["started_at"]) if source.payload.get("started_at") else None
     credits = saved_credit_values(credits, save_credits(db, group, credits, observed_at=observed_at))
+    if review_inputs is not None:
+        # Matching itself publishes credits. Remember the values after publication.
+        review_inputs.rewards = reward_signatures(db, [buying_group_id])[buying_group_id]
     local_tracking_keys = {tn.casefold() for tn in all_trackings}
 
     def receipt_tracking(row: buyinggroup_api.BuyinggroupReceipt) -> str:
@@ -3592,6 +3615,7 @@ def _check_receiving_bfmr(
     group: BuyingGroup,
     group_name: str,
     source: ReceiptSource | None = None,
+    review_inputs: ReviewInputs | None = None,
 ) -> CheckReceivingResult:
     source = source or ReceiptSource()
     buying_group_id = int(group.id)
@@ -3744,7 +3768,7 @@ def _check_receiving_bfmr(
 
     matches = _exclude_claimed_receipt_updates(matches, scanned_with_orders)
 
-    known_trackings = _known_shipment_trackings(db)
+    known_trackings = review_inputs if review_inputs is not None else _known_shipment_trackings(db)
     unknown_receipts: list[dict[str, Any]] = []
     orphan_seen: set[int] = set()
     for row in receipts:

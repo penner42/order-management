@@ -10,6 +10,37 @@ function session(receiptId: string) {
   }]
 }
 
+test('diagnostics load independently on demand and retry without losing edits', async ({ app }) => {
+  const parts: string[] = []
+  const review = { ...session('SAVED')[0], rematched_at: '2026-12-19T12:00:00+00:00', unmatched_count: 1, has_raw_csv: true }
+  await app.route('**/api/buying-groups/receiving-review', route => route.fulfill({ json: [review] }))
+  await app.route('**/api/buying-groups/receiving-review/987654/diagnostics?*', route => {
+    const params = new URL(route.request().url()).searchParams
+    expect(params.get('revision')).toBe(review.rematched_at)
+    const part = params.get('part')!
+    parts.push(part)
+    if (part === 'unmatched') return route.fulfill({ json: [
+      { item_id: 456, order_id: 42, description: 'Unmatched headphones', quantity: 1, tracking_numbers: ['TN-42'] },
+    ] })
+    if (parts.length === 2) return route.fulfill({ status: 503, json: { detail: 'Details unavailable' } })
+    return route.fulfill({ json: 'Raw warehouse response' })
+  })
+  await app.goto('/receiving-review')
+  const input = app.getByLabel('Receipt ID', { exact: true })
+  await input.fill('UNSAVED')
+  await app.getByRole('button', { name: 'Show unmatched items and API raw response' }).click()
+  expect(parts).toEqual([])
+  await app.getByRole('button', { name: 'Show unmatched items (1)' }).click()
+  await expect(app.getByText(/Unmatched headphones/)).toBeVisible()
+  expect(parts).toEqual(['unmatched'])
+  await app.getByRole('button', { name: 'Show raw API response' }).click()
+  await expect(app.getByRole('alert')).toContainText('Details unavailable')
+  await app.getByRole('button', { name: 'Retry' }).click()
+  await expect(app.getByText('Raw warehouse response')).toBeVisible()
+  await expect(input).toHaveValue('UNSAVED')
+  expect(parts).toEqual(['unmatched', 'raw', 'raw'])
+})
+
 test('Receiving tab shows a dot until the last match is applied', async ({ app }) => {
   let pending = true
   await app.route('**/api/buying-groups/receiving-review/has-pending', route => route.fulfill({ json: pending }))

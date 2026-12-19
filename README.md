@@ -177,16 +177,22 @@ The Log screen continues to use the database; no migration is required.
 ### Receiving matches
 
 Manual and scheduled **Check receiving** runs save complete receipt data for all
-supported buying groups. Opening Receiving, or returning to its browser tab,
-matches the saved receipts against current saved orders without contacting the
-buying group. New warehouse receipts still require a receipt check.
+supported buying groups. When you open Receiving or return to its browser tab,
+the app checks which groups need to match receipts again. It reuses saved
+suggestions for unchanged groups, including groups with no pending matches.
+New warehouse receipts still require a receipt check.
 
 Unsaved receiving edits and open receipt-link dialogs pause tab-return refreshes.
 **Reload current matches** discards unsaved receiving edits and refreshes the
 suggestions. Applying matches does not remove the saved receipt data.
 
-Migration `080` adds the receipt cache. Existing pending reviews remain available;
-each group starts using cached matching after its next successful receipt check.
+Expand a group’s diagnostic controls to load unmatched items or the raw API
+response. **All receipt details** loads the provider fields for an unresolved
+receipt. These controls read the saved check without contacting the warehouse.
+
+Migration `096` records which inputs produced a group’s suggestions. Existing
+receipt caches are matched once on first use. Reviews created before migration
+`080` remain available until the next successful receipt check.
 
 ### Receiving audit
 

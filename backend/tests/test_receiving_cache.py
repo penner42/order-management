@@ -12,7 +12,7 @@ from uuid import uuid4
 from threading import Event
 
 from fastapi import HTTPException
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import sessionmaker
 
 from app.database import Base
@@ -97,7 +97,7 @@ class ReceivingCacheTests(unittest.TestCase):
                     {"item_id": "Headphones", "upc": "123", "qty": 1, "price": "20", "total": "20", "verified": True}]}))
             result = receiving.check_receiving_for_group(self.db, buying_group_id=self.group.id)
         if not result.error:
-            receiving.save_receiving_review_pending(self.db, result.session_payload)
+            receiving.save_receiving_review_pending(self.db, result.session_payload, review_inputs=result.review_inputs)
         return result
 
     def rematch(self):
@@ -108,6 +108,105 @@ class ReceivingCacheTests(unittest.TestCase):
                 stack.enter_context(patch.object(buyinggroup, method, side_effect=AssertionError("Network forbidden")))
             stack.enter_context(patch.object(dealandrunner, "list_damaged_items", side_effect=AssertionError("Network forbidden")))
             return receiving.list_receiving_review_pending_payloads(self.db)
+
+    def test_unchanged_groups_including_empty_reviews_skip_replay(self):
+        self.shipment.tracking_number = "NEW"
+        self.check("parsefile")
+        with patch.object(receiving, "_check_receiving_parsefile", wraps=receiving._check_receiving_parsefile) as replay:
+            original = self.rematch()
+            self.assertEqual(self.rematch(), original)
+            replay.assert_not_called()
+            self.item.status = ItemStatus.CANCELED
+            self.db.commit()
+            self.assertEqual(self.rematch(), [])
+            self.assertEqual(self.rematch(), [])
+            self.assertEqual(replay.call_count, 1)
+            self.item.status = ItemStatus.SHIPPED
+            self.db.commit()
+            self.assertEqual(len(self.rematch()), 1)
+            self.assertEqual(replay.call_count, 2)
+        self.check("parsefile", count=0)
+        self.assertEqual(self.rematch(), [])
+
+    def test_saved_receipt_checks_are_reused_across_all_providers(self):
+        self.shipment.tracking_number = "NEW"
+        for framework in self.responses():
+            with self.subTest(framework=framework):
+                self.assertIsNone(self.check(framework).error)
+                name = "_check_receiving_" + framework
+                with patch.object(receiving, name, side_effect=AssertionError("Unexpected replay")):
+                    session, = self.rematch()
+                    self.assertEqual(session["matches"][0]["item_id"], self.item.id)
+
+    def test_refresh_replays_only_changed_groups_and_tracks_cross_group_aliases(self):
+        self.check("parsefile")
+        other = BuyingGroup(name="Other", api_framework="parsefile")
+        self.db.add(other)
+        self.db.flush()
+        cache = self.db.get(ReceivingReceiptCache, self.group.id)
+        self.db.add(ReceivingReceiptCache(buying_group_id=other.id, provider_identity=provider_identity(other),
+                                         fetched_at=cache.fetched_at, payload=cache.payload))
+        self.db.commit()
+        with patch.object(receiving, "_known_shipment_trackings", wraps=receiving._known_shipment_trackings) as scan:
+            self.assertEqual(len(self.rematch()), 2)
+            scan.assert_called_once()
+        with patch.object(receiving, "_check_receiving_parsefile", wraps=receiving._check_receiving_parsefile) as replay:
+            self.shipment.tracking_number = "UNRELATED"
+            self.db.commit()
+            self.assertEqual(len(self.rematch()), 2)
+            self.assertEqual([call.kwargs["group"].id for call in replay.call_args_list], [self.group.id])
+            self.shipment.notes = "Warehouse tracking: NEW"
+            self.db.commit()
+            matched, = self.rematch()
+            self.assertEqual(matched["matches"][0]["item_id"], self.item.id)
+            self.assertEqual(replay.call_count, 3)
+            self.shipment.notes = None
+            self.db.commit()
+            self.assertEqual(len(self.rematch()), 2)
+            self.assertEqual(replay.call_count, 5)
+
+    def test_untracked_lines_do_not_query_shipments_individually(self):
+        self.db.add_all([Item(order=self.order, status=ItemStatus.SUBMITTED) for _ in range(30)])
+        self.db.commit()
+        gid = self.group.id
+        queries = []
+        event.listen(self.engine, "before_cursor_execute", lambda conn, cur, sql, *args: queries.append(sql))
+        items, pending, _ = receiving._collect_pending(self.db, buying_group_id=gid)
+        self.assertEqual(len(items), 31)
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(len(queries), 2)
+
+    def test_review_defers_diagnostics_and_rejects_stale_or_changed_accounts(self):
+        rows = self.responses()
+        rows["parsefile"][2].rows[0].raw = {"sku": "example"}
+        with patch.object(self, "responses", return_value=rows):
+            self.check("parsefile")
+        summary, = buying_groups.list_receiving_review(db=self.db)
+        data = summary.model_dump()
+        for name in ("raw_csv", "unmatched", "searched_trackings"):
+            self.assertNotIn(name, data)
+        receipt, = data["unknown_receipts"]
+        self.assertNotIn("source_data", receipt)
+        self.assertTrue(receipt["has_source_data"])
+        self.assertEqual(summary.unmatched_count, 1)
+        self.assertTrue(summary.has_raw_csv)
+
+        def details(part, revision=summary.rematched_at or summary.created_at):
+            return buying_groups.receiving_diagnostics(summary.buying_group_id, part, revision,
+                                                      receipt["receipt_key"], db=self.db)
+
+        with patch.object(receiving, "_check_receiving_parsefile", side_effect=AssertionError("Unexpected replay")):
+            self.assertEqual(details("raw"), "csv")
+            self.assertEqual(details("unmatched")[0].item_id, self.item.id)
+            self.assertEqual(details("receipt")["raw"]["sku"], "example")
+        with self.assertRaises(HTTPException) as stale:
+            details("raw", "old")
+        self.assertEqual(stale.exception.status_code, 409)
+        self.group.base_url = "https://changed.example.com"
+        self.db.commit()
+        with self.assertRaises(HTTPException) as changed:
+            details("raw")
+        self.assertEqual(changed.exception.status_code, 404)
 
     def test_dnr_damage_match_splits_one_unit_and_keeps_receipt_for_remainder(self):
         self.item.quantity = 2

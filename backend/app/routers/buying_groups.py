@@ -6,6 +6,7 @@ import json
 import logging
 from datetime import datetime, timedelta, timezone
 from threading import Event
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
@@ -32,7 +33,8 @@ from app.schemas.buying_group import (
     BuyingGroupUpdate,
     ReceivingReviewPruneRequest,
     ReceivingReviewPruneResponse,
-    ReceivingReviewSession,
+    ReceivingReviewSummary,
+    ReceivingReviewUnmatched,
     ReceivingDamageMatchRequest,
     ReceivingReceiptLinkRequest,
     ReceivingReceiptUnlinkRequest,
@@ -53,7 +55,7 @@ from app.utils.buying_group_apis.submit_tracking import (
 )
 
 from app.utils.receiving_links import (
-    applied_receipt_pairs, candidate_lines, link_receipt, receipt_is_applied, unlink_receipt,
+    applied_receipt_pairs, candidate_lines, link_receipt, receipt_is_applied, receipt_key, unlink_receipt,
 )
 from app.utils.receiving_audit import build_receiving_audit
 from app.utils.receiving_cache import provider_identity
@@ -92,14 +94,51 @@ def create_buying_group(data: BuyingGroupCreate, db: Session = Depends(get_db), 
     return group
 
 
-@router.get("/receiving-review", response_model=list[ReceivingReviewSession])
+def _review_summary(payload: dict) -> ReceivingReviewSummary:
+    return ReceivingReviewSummary.model_validate({
+        **payload,
+        "has_raw_csv": bool(payload.get("raw_csv")),
+        "unmatched_count": len(payload.get("unmatched") or []),
+        "unknown_receipts": [{**r, "has_source_data": bool(r.get("source_data"))}
+                             for r in payload.get("unknown_receipts", [])],
+    })
+
+
+@router.get("/receiving-review", response_model=list[ReceivingReviewSummary])
 def list_receiving_review(
     db: Session = Depends(get_db),
     _: User = Depends(get_current_user),
 ):
     """All buying groups with pending warehouse matches awaiting apply."""
     payloads = list_receiving_review_pending_payloads(db)
-    return [ReceivingReviewSession.model_validate(p) for p in payloads]
+    return [_review_summary(p) for p in payloads]
+
+
+@router.get("/receiving-review/{group_id}/diagnostics")
+def receiving_diagnostics(
+    group_id: int, part: Literal["unmatched", "raw", "receipt"],
+    revision: str, key: str | None = None,
+    db: Session = Depends(get_db), _: User = Depends(get_current_user),
+):
+    """Read one part of the displayed snapshot, without re-running matching."""
+    result = (db.query(BuyingGroup, ReceivingReviewPending.payload, ReceivingReceiptCache.provider_identity)
+              .select_from(BuyingGroup)
+              .join(ReceivingReviewPending, ReceivingReviewPending.buying_group_id == BuyingGroup.id)
+              .outerjoin(ReceivingReceiptCache, ReceivingReceiptCache.buying_group_id == BuyingGroup.id)
+              .filter(BuyingGroup.id == group_id).first())
+    if not result or (result.provider_identity is not None and result.provider_identity != provider_identity(result[0])):
+        raise HTTPException(404, "Receiving review no longer available. Refresh Receiving.")
+    payload = result.payload
+    if revision != (payload.get("rematched_at") or payload.get("created_at") or ""):
+        raise HTTPException(409, "Receiving review changed. Refresh Receiving for current details.")
+    if part == "raw":
+        return payload.get("raw_csv") or ""
+    if part == "unmatched":
+        return [ReceivingReviewUnmatched.model_validate(item) for item in payload.get("unmatched", [])]
+    for receipt in payload.get("unknown_receipts", []):
+        if receipt_key(receipt) == key:
+            return receipt.get("source_data") or {}
+    raise HTTPException(404, "Receipt no longer available. Refresh Receiving.")
 
 
 @router.get("/receiving-review/has-pending", response_model=bool)
@@ -156,27 +195,27 @@ def receiving_candidates(
                            damaged_warehouse_id=damaged_warehouse_id)
 
 
-@router.post("/receiving-review/match-damage", response_model=ReceivingReviewSession)
+@router.post("/receiving-review/match-damage", response_model=ReceivingReviewSummary)
 def match_damaged_warehouse_item(
     body: ReceivingDamageMatchRequest, db: Session = Depends(get_db), _: User = Depends(get_current_user),
 ):
-    return match_receiving_return(db, body)
+    return _review_summary(match_receiving_return(db, body))
 
 
-@router.post("/receiving-review/link", response_model=ReceivingReviewSession)
+@router.post("/receiving-review/link", response_model=ReceivingReviewSummary)
 def link_unknown_receipt(
     body: ReceivingReceiptLinkRequest, db: Session = Depends(get_db),
     _: User = Depends(get_current_user),
 ):
-    return link_receipt(db, body)
+    return _review_summary(link_receipt(db, body))
 
 
-@router.post("/receiving-review/unlink", response_model=ReceivingReviewSession)
+@router.post("/receiving-review/unlink", response_model=ReceivingReviewSummary)
 def unlink_unknown_receipt(
     body: ReceivingReceiptUnlinkRequest, db: Session = Depends(get_db),
     _: User = Depends(get_current_user),
 ):
-    return unlink_receipt(db, body.buying_group_id, body.receipt_key)
+    return _review_summary(unlink_receipt(db, body.buying_group_id, body.receipt_key))
 
 
 @router.get("/receiving-audit")
@@ -762,7 +801,7 @@ def _execute_received_check(
         result = check_receiving_for_group(db, buying_group_id=group_id, **access_kwargs)
         actionable = 0
         if result.session_payload and not result.error:
-            actionable = save_receiving_review_pending(db, result.session_payload)
+            actionable = save_receiving_review_pending(db, result.session_payload, review_inputs=result.review_inputs)
 
         _stamp_received_check_last_run(db, group_id)
         trackings = _matched_trackings_from_result(result)

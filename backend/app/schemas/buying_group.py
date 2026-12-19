@@ -229,14 +229,14 @@ class ReceivingReviewUnmatched(BaseModel):
     void_matched: bool = False
 
 
-class ReceivingReviewUnknownReceipt(BaseModel):
+class ReceivingReviewUnknownSummary(BaseModel):
     """BG receipt whose tracking is not present on any OM shipment."""
 
     receipt_id: str | None = None
     receipt_key: str | None = None
     tracking_number: str
     tracking_numbers: list[str] = Field(default_factory=list)
-    source_data: dict = Field(default_factory=dict)
+    has_source_data: bool = False
     receipt_upc: str | None = None
     linkable: bool = True
     bg_order_id: str | None = None
@@ -250,6 +250,10 @@ class ReceivingReviewUnknownReceipt(BaseModel):
     created_dt: str | None = None
     scanned_at: str | None = None
     delivery: str | None = None
+
+
+class ReceivingReviewUnknownReceipt(ReceivingReviewUnknownSummary):
+    source_data: dict = Field(default_factory=dict)
 
 
 class ReceivingDamagedItem(BaseModel):
@@ -269,22 +273,28 @@ class ReceivingDamageMatchRequest(BaseModel):
     expected_quantity: int = Field(ge=1)
 
 
-class ReceivingReviewSession(BaseModel):
+class ReceivingReviewSummary(BaseModel):
     rematched_at: str | None = None
     buying_group_id: int
     buying_group_name: str
     created_at: str | None = None
     not_found_count: int = 0
     void_skipped_count: int = 0
-    searched_trackings: list[str] = []
-    raw_csv: str = ""
     csv_row_count: int = 0
-    unmatched: list[ReceivingReviewUnmatched] = []
-    unknown_receipts: list[ReceivingReviewUnknownReceipt] = []
+    unmatched_count: int = 0
+    has_raw_csv: bool = False
+    unknown_receipts: list[ReceivingReviewUnknownSummary] = []
     damaged_items: list[ReceivingDamagedItem] | None = None
     damaged_items_error: bool = False
     buyinggroup_returns: bool = False
     matches: list[ReceivingReviewMatch] = []
+
+
+class ReceivingReviewSession(ReceivingReviewSummary):
+    searched_trackings: list[str] = []
+    raw_csv: str = ""
+    unmatched: list[ReceivingReviewUnmatched] = []
+    unknown_receipts: list[ReceivingReviewUnknownReceipt] = []
 
 
 class ReceivingReviewPruneRequest(BaseModel):
