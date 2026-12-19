@@ -8,7 +8,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import event
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.orm import Session, object_session
+from sqlalchemy.orm import Session, object_session, selectinload
 
 from app.models import (BrowserImportLog, BuyingGroup, Item, Order, Payment, PaymentLineItem,
     PaymentSource, PaymentReview, PaymentCoverage, PaymentCorrection, MonarchPaymentReceipt)
@@ -50,6 +50,23 @@ def breakdown(payment):
     return {"linked_amount": str(linked), "correction_amount": str(corrections),
         "historical_amount": str(historical), "adjustment_amount": str(adjustment),
         "unresolved_amount": str(payment_amount(payment) - linked - corrections - historical - adjustment)}
+
+
+def preload_receipt_evidence(db, payments):
+    """Keep the rows used by receipt_conflict's Session.get calls alive during serialization."""
+    from app.models import MonarchDeposit
+    confirmations = {p.monarch_receipt_link.confirmation for p in payments if p.monarch_receipt_link}
+    if not confirmations:
+        return []
+    deposit_ids = {c.deposit_id for c in confirmations}
+    payment_ids = {row["id"] for c in confirmations for row in c.evidence["payments"]}
+    deposits = db.query(MonarchDeposit).filter(MonarchDeposit.id.in_(deposit_ids)).all()
+    # One confirmation can also cover payments outside this batch. Legacy
+    # payments derive their totals from line items and corrections.
+    covered = db.query(Payment).filter(Payment.id.in_(payment_ids)).options(
+        selectinload(Payment.line_items), selectinload(Payment.corrections),
+    ).all()
+    return deposits + covered
 
 
 def receipt_conflict(payment):

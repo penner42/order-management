@@ -73,13 +73,21 @@ def match_includes_receipt(match: dict, receipt: dict) -> bool:
     return not source_item or not matched_item or source_item == matched_item
 
 
-def pending_row(db: Session, group_id: int) -> ReceivingReviewPending:
-    if db.query(BuyingGroup).filter_by(id=group_id).with_for_update().first() is None:
+def _lock_pending_rows(db: Session, group_ids: set[int]) -> list[ReceivingReviewPending]:
+    groups = (db.query(BuyingGroup.id).filter(BuyingGroup.id.in_(group_ids))
+              .order_by(BuyingGroup.id).with_for_update().all())
+    if len(groups) != len(group_ids):
         raise HTTPException(404, "Buying group not found.")
-    row = db.query(ReceivingReviewPending).filter_by(buying_group_id=group_id).with_for_update().first()
-    if row is None:
+    rows = (db.query(ReceivingReviewPending)
+            .filter(ReceivingReviewPending.buying_group_id.in_(group_ids))
+            .order_by(ReceivingReviewPending.buying_group_id).populate_existing().with_for_update().all())
+    if len(rows) != len(group_ids):
         raise HTTPException(409, "Receiving review changed. Refresh and select the receipt again.")
-    return row
+    return rows
+
+
+def pending_row(db: Session, group_id: int) -> ReceivingReviewPending:
+    return _lock_pending_rows(db, {group_id})[0]
 
 
 def with_receipt_keys(payload: dict) -> dict:
@@ -413,36 +421,47 @@ def unlink_receipt(db: Session, group_id: int, key: str) -> dict:
     return with_receipt_keys(payload)
 
 
-def validate_manual_link_batch(db: Session, entries: list[ItemBulkUpdateEntry]) -> None:
-    """All allocations of a receipt must be consumed in the same transaction."""
-    manual = [e for e in entries if e.receiving_group_id is not None or e.receiving_row_id]
-    if any(e.receiving_group_id is None or not e.receiving_row_id for e in manual):
-        raise HTTPException(400, "Both receiving group and row are required.")
-    for group_id in sorted({e.receiving_group_id for e in manual}):
-        row = pending_row(db, group_id)
-        submitted = [(e.receiving_row_id, e.item_id) for e in manual if e.receiving_group_id == group_id]
-        if len(set(submitted)) != len(submitted):
+def stage_manual_links(db: Session, entries: list[ItemBulkUpdateEntry]) -> dict[tuple[int, str, int], dict]:
+    """Lock each review once. Queue removals commit together with the item edits."""
+    by_group: dict[int, set[tuple[str, int]]] = {}
+    for entry in entries:
+        if entry.receiving_group_id is None and not entry.receiving_row_id:
+            continue
+        if entry.receiving_group_id is None or not entry.receiving_row_id:
+            raise HTTPException(400, "Both receiving group and row are required.")
+        submitted = by_group.setdefault(entry.receiving_group_id, set())
+        pair = (entry.receiving_row_id, entry.item_id)
+        if pair in submitted:
             raise HTTPException(400, "Select each receipt allocation once.")
-        matches = [m for m in row.payload.get("matches", []) if m.get("manual_receipt")]
-        keys = {m["manual_receipt_key"] for m in matches if (m["row_id"], m["item_id"]) in submitted}
-        required = {(m["row_id"], m["item_id"]) for m in matches if m["manual_receipt_key"] in keys}
-        if not required.issubset(set(submitted)):
+        submitted.add(pair)
+    if not by_group:
+        return {}
+
+    selected = {}
+    for row in _lock_pending_rows(db, set(by_group)):
+        group_id = row.buying_group_id
+        submitted = by_group[group_id]
+        payload = dict(row.payload)
+        matches = payload.get("matches", [])
+        manual = {(m["row_id"], m["item_id"]): m for m in matches if m.get("manual_receipt")}
+        if not submitted.issubset(manual):
+            raise HTTPException(409, "Manual receipt assignment changed. Refresh receiving review.")
+        keys = {manual[pair]["manual_receipt_key"] for pair in submitted}
+        if any(m["manual_receipt_key"] in keys and pair not in submitted for pair, m in manual.items()):
             raise HTTPException(409, "Apply all linked items for this receipt together.")
+        for row_id, item_id in submitted:
+            selected[group_id, row_id, item_id] = manual[row_id, item_id]
+        item_ids = {item_id for _, item_id in submitted}
+        payload["matches"] = [m for m in matches if not m.get("manual_receipt") or m["manual_receipt_key"] not in keys]
+        payload["unmatched"] = [m for m in payload.get("unmatched", []) if m.get("item_id") not in item_ids]
+        store_payload(db, row, payload)
+    return selected
 
 
-def apply_manual_link(db: Session, item: Item, entry: ItemBulkUpdateEntry, changes: dict) -> dict:
-    if entry.receiving_group_id is None or not entry.receiving_row_id:
-        raise HTTPException(400, "Both receiving group and row are required.")
+def apply_manual_link(item: Item, entry: ItemBulkUpdateEntry, changes: dict, match: dict) -> dict:
     if set(changes) - {"receipt_id", "receipt_tracking_number", "receipt_upc", "status", "scanned_at", "price_sold", "reward"}:
         raise HTTPException(400, "Apply receipt details separately from other line edits.")
-    row = pending_row(db, entry.receiving_group_id)
-    # Refresh retains the caller's joined eager loads; lock only the item so
-    # PostgreSQL does not try to lock nullable order/buying-group join rows.
-    db.refresh(item, with_for_update={"of": Item})
-    payload = dict(row.payload)
-    match = next((m for m in payload.get("matches", [])
-                  if m.get("row_id") == entry.receiving_row_id and m.get("manual_receipt")), None)
-    if match is None or match["item_id"] != item.id or item.order.buying_group_id != entry.receiving_group_id:
+    if match["item_id"] != item.id or item.order.buying_group_id != entry.receiving_group_id:
         raise HTTPException(409, "Manual receipt assignment changed. Refresh receiving review.")
     if item.quantity != match["quantity"]:
         raise HTTPException(409, "Line quantity changed. Unlink and select the line again.")
@@ -458,8 +477,4 @@ def apply_manual_link(db: Session, item: Item, entry: ItemBulkUpdateEntry, chang
         changes.pop("status", None)
     else:
         changes["status"] = ItemStatus.SCANNED
-    payload["matches"] = [m for m in payload.get("matches", []) if m is not match]
-    payload["unmatched"] = [m for m in payload.get("unmatched", []) if m.get("item_id") != item.id]
-    store_payload(db, row, payload)
-    # No commit: item changes and queue removal commit together in bulk-update.
     return changes

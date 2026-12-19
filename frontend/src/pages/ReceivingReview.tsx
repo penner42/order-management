@@ -548,7 +548,7 @@ const ReceivingGroupSection = memo(function ReceivingGroupSection({
       receiving_allocation?: { quantity: number; expected_quantity: number }
     }> = []
     const appliedKeys: string[] = []
-    const appliedItemIds: number[] = []
+    const appliedItemIds = new Set<number>()
 
     setApplying(true)
     setApplyError(null)
@@ -620,7 +620,7 @@ const ReceivingGroupSection = memo(function ReceivingGroupSection({
         }
         updates.push(entry)
         appliedKeys.push(key)
-        appliedItemIds.push(m.item_id)
+        appliedItemIds.add(m.item_id)
       }
 
       if (updates.length === 0) return
@@ -639,10 +639,7 @@ const ReceivingGroupSection = memo(function ReceivingGroupSection({
         const next = new Set(prev)
         for (const key of appliedKeys) next.add(key)
         for (const m of matches) {
-          if (
-            m.match_kind === 'not_received' &&
-            appliedKeys.some((k) => k.startsWith(`${m.item_id}:`))
-          ) {
+          if (m.match_kind === 'not_received' && appliedItemIds.has(m.item_id)) {
             next.add(rowKey(m))
           }
         }
@@ -651,7 +648,7 @@ const ReceivingGroupSection = memo(function ReceivingGroupSection({
       // Prune the saved suggestions after the item updates commit.
       await api.post<{ deleted: boolean }>('/buying-groups/receiving-review/prune', {
         buying_group_id: session.buying_group_id,
-        item_ids: [...new Set(appliedItemIds)],
+        item_ids: [...appliedItemIds],
       })
     } catch (e) {
       console.error(e)

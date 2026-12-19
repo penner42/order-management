@@ -11,6 +11,7 @@ import urllib.error
 from decimal import Decimal, InvalidOperation
 
 from sqlalchemy import or_, text
+from sqlalchemy.orm import contains_eager, defer, selectinload
 
 from app.config import settings
 from app.database import SessionLocal
@@ -129,6 +130,34 @@ def enqueue_order(db, order):
     db.query(Order.id).filter(Order.id == order.id).with_for_update().first()
     tasks = db.query(BfmrOrderTask).filter_by(order_id=order.id).all()
     group = db.get(BuyingGroup, order.buying_group_id) if order.buying_group_id else None
+    _reconcile_order_tasks(db, order, group, tasks)
+
+
+def refresh_order_tasks(db, order_ids):
+    """Reconcile item edits, including orders that have moved away from BFMR."""
+    db.flush()
+    ids = sorted(set(order_ids))
+    if not ids:
+        return
+    # FOR NO KEY UPDATE still serializes registrations, while allowing the
+    # foreign-key locks taken by another split on a different line.
+    db.query(Order.id).filter(Order.id.in_(ids)).order_by(Order.id).with_for_update(key_share=True).all()
+    tasks = defaultdict(list)
+    for task in db.query(BfmrOrderTask).filter(BfmrOrderTask.order_id.in_(ids)).populate_existing():
+        tasks[task.order_id].append(task)
+
+    # Re-read complete orders after the flush so splits and deletions count.
+    orders = (
+        db.query(Order).outerjoin(Order.buying_group)
+        .filter(Order.id.in_(ids), or_(BuyingGroup.api_framework == "bfmr", Order.id.in_(list(tasks))))
+        .options(contains_eager(Order.buying_group), defer(Order.best_buy_details), selectinload(Order.items))
+        .populate_existing().order_by(Order.id)
+    )
+    for order in orders:
+        _reconcile_order_tasks(db, order, order.buying_group, tasks[order.id])
+
+
+def _reconcile_order_tasks(db, order, group, tasks):
     current = snapshots(order, group) if group and group.api_framework == "bfmr" else {}
     known = set()
     changed_registered = any(task.allocations and

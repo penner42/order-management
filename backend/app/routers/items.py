@@ -8,8 +8,9 @@ from sqlalchemy.orm import Session, selectinload, joinedload
 from app.submission_policy import require_group_submissions_enabled
 from app.auth import get_current_user
 from app.database import get_db
-from app.models import Item, Order, Shipment, ShipmentItem, User, PaymentLineItem
+from app.models import Item, MonarchPaymentReceipt, Order, Payment, PaymentLineItem, ShipmentItem, User
 from app.models.item import ItemStatus
+from app.payment_ledger import preload_receipt_evidence
 from app.schemas.item import (
     ItemBulkDeleteRequest,
     ItemBulkUpdateRequest,
@@ -22,8 +23,8 @@ from app.schemas.item import (
     ItemSubmitTrackingResponse,
     ItemUpdate,
 )
-from app.utils.item_split import split_item_record
-from app.utils.receiving_links import apply_manual_link, validate_manual_link_batch
+from app.utils.item_split import prepare_item_split, split_item_record
+from app.utils.receiving_links import apply_manual_link, stage_manual_links
 from app.utils.buying_group_apis.gobuyme import TrackerChoiceRequired, normalize_tracking
 from app.utils.buying_group_apis.submit_tracking import (
     find_shipped_items_sharing_tracking,
@@ -33,7 +34,7 @@ from app.utils.buying_group_apis.submit_tracking import (
     tracking_number_for_item,
 )
 from app.utils.dates import to_date_only
-from app.bfmr_orders import enqueue_order
+from app.bfmr_orders import refresh_order_tasks
 
 logger = logging.getLogger(__name__)
 
@@ -46,15 +47,6 @@ _ITEM_DATE_FIELDS = frozenset({
 })
 
 router = APIRouter(prefix="/items", tags=["items"])
-
-
-def _refresh_bfmr_tasks(db, order_ids):
-    db.flush()
-    for order_id in set(order_ids):
-        order = db.get(Order, order_id)
-        if order:
-            db.expire(order, ["items"])
-            enqueue_order(db, order)
 
 
 @router.get("", response_model=list[ItemRead])
@@ -80,10 +72,42 @@ def _normalize_item_dates(data: dict) -> dict:
 def create_item(data: ItemCreate, db: Session = Depends(get_db), _: User = Depends(get_current_user)):
     item = Item(**_normalize_item_dates(data.model_dump()))
     db.add(item)
-    _refresh_bfmr_tasks(db, [item.order_id])
+    refresh_order_tasks(db, [item.order_id])
     db.commit()
     db.refresh(item)
     return item
+
+
+def _lock_bulk_items(db: Session, data: ItemBulkUpdateRequest, manual: bool) -> dict[int, Item]:
+    ids = {entry.item_id for entry in data.updates}
+    splitting = any(a.quantity < a.expected_quantity for entry in data.updates if (a := entry.receiving_allocation))
+    delivering = any(entry.delivered_at is not None for entry in data.updates)
+    # The payment rematch hook reads each changed item's group on flush.
+    query = db.query(Item).filter(Item.id.in_(ids)).options(
+        joinedload(Item.order).load_only(Order.buying_group_id),
+    )
+    if manual or splitting:
+        query = query.options(selectinload(Item.payment_line_items))
+    if delivering:
+        query = query.options(selectinload(Item.shipment_items).joinedload(ShipmentItem.shipment))
+    elif splitting:
+        query = query.options(selectinload(Item.shipment_items))
+    # Lock in a stable order, then validate and apply in the original request order.
+    items = query.order_by(Item.id).populate_existing().with_for_update(of=Item).all()
+    return {item.id: item for item in items}
+
+
+def _reload_bulk_items(db: Session, ids: list[int], submitting: bool) -> dict[int, Item]:
+    query = db.query(Item).filter(Item.id.in_(set(ids))).options(
+        selectinload(Item.payment_line_items).joinedload(PaymentLineItem.payment)
+        .joinedload(Payment.monarch_receipt_link).joinedload(MonarchPaymentReceipt.confirmation),
+    )
+    if submitting:
+        query = query.options(
+            joinedload(Item.order).joinedload(Order.buying_group),
+            selectinload(Item.shipment_items).joinedload(ShipmentItem.shipment),
+        )
+    return {item.id: item for item in query.populate_existing()}
 
 
 @router.post("/bulk-update", response_model=ItemBulkUpdateResponse)
@@ -93,28 +117,21 @@ def bulk_update_items(
     _: User = Depends(get_current_user),
 ):
     """Update multiple items in a single request. delivered_at in entry is applied to the item's shipment."""
+    if not data.updates:
+        return ItemBulkUpdateResponse(items=[])
     updated: list[Item] = []
     newly_submitted: list[Item] = []
-    receiving_remainders: dict[int, int | None] = {}
-    validate_manual_link_batch(db, data.updates)
+    receiving_remainders: dict[int, Item | None] = {}
+    manual_links = stage_manual_links(db, data.updates)
+    originals = _lock_bulk_items(db, data, bool(manual_links))
     for entry in data.updates:
         allocation = entry.receiving_allocation
-        target_id = receiving_remainders.get(entry.item_id, entry.item_id) if allocation else entry.item_id
-        if target_id is None:
-            raise HTTPException(409, "The receiving allocations exceed the order line quantity.")
-        query = (
-            db.query(Item)
-            .filter(Item.id == target_id)
-            .options(
-                selectinload(Item.shipment_items).joinedload(ShipmentItem.shipment),
-                joinedload(Item.order).joinedload(Order.buying_group),
-            )
-        )
-        if entry.apply_tracking_reward_price_correction or allocation:
-            query = query.populate_existing().with_for_update(of=Item)
-        item = query.first()
-        if not item:
+        original = originals.get(entry.item_id)
+        if original is None:
             raise HTTPException(status_code=404, detail=f"Item {entry.item_id} not found")
+        item = receiving_remainders.get(entry.item_id, original) if allocation else original
+        if item is None:
+            raise HTTPException(409, "The receiving allocations exceed the order line quantity.")
         if allocation:
             if (entry.status != ItemStatus.SCANNED or "quantity" in entry.model_fields_set
                     or entry.receiving_row_id or entry.receiving_group_id is not None):
@@ -123,11 +140,12 @@ def bulk_update_items(
                     or item.quantity != allocation.expected_quantity or allocation.quantity > item.quantity):
                 raise HTTPException(409, "The order line changed. Refresh Receiving Review before applying.")
             if allocation.quantity < item.quantity:
-                remainder = split_item_record(db, item, ItemSplitRequest(
+                remainder = prepare_item_split(item, ItemSplitRequest(
                     keep_quantity=allocation.quantity, copy_tracking=True,
                     split_off_status=ItemStatus.NEEDS_REVIEW,
                 ))
-                receiving_remainders[entry.item_id] = remainder.id
+                db.add(remainder)
+                receiving_remainders[entry.item_id] = remainder
             else:
                 receiving_remainders[entry.item_id] = None
         if entry.apply_tracking_reward_price_correction:
@@ -143,8 +161,9 @@ def bulk_update_items(
             exclude={"item_id", "delivered_at", "warehouse_tracking", "receiving_group_id",
                      "receiving_row_id", "apply_tracking_reward_price_correction", "receiving_allocation"},
         )
-        if entry.receiving_row_id or entry.receiving_group_id is not None:
-            payload = apply_manual_link(db, item, entry, payload)
+        if entry.receiving_group_id is not None:
+            match = manual_links[entry.receiving_group_id, entry.receiving_row_id, entry.item_id]
+            payload = apply_manual_link(item, entry, payload, match)
         elif entry.warehouse_tracking and "receipt_tracking_number" not in payload:
             # Compatibility for older receiving clients; never write shared notes.
             payload["receipt_tracking_number"] = entry.warehouse_tracking.strip() or None
@@ -153,12 +172,10 @@ def bulk_update_items(
                 setattr(item, k, to_date_only(v) if v is not None else None)
             else:
                 setattr(item, k, v)
-        if getattr(entry, "delivered_at", None) is not None:
-            si = db.query(ShipmentItem).filter(ShipmentItem.item_id == item.id).first()
-            if si:
-                shipment = db.query(Shipment).filter(Shipment.id == si.shipment_id).first()
-                if shipment:
-                    shipment.delivered_at = to_date_only(entry.delivered_at)
+        if entry.delivered_at is not None and original.shipment_items:
+            shipment = original.shipment_items[0].shipment
+            if shipment:
+                shipment.delivered_at = to_date_only(entry.delivered_at)
         if (
             "status" in payload
             and item.status == ItemStatus.SUBMITTED
@@ -166,18 +183,24 @@ def bulk_update_items(
         ):
             newly_submitted.append(item)
         updated.append(item)
-    _refresh_bfmr_tasks(db, [item.order_id for item in updated])
+    refresh_order_tasks(db, [item.order_id for item in updated])
+    # Splits now have IDs. Capture them before commit expires the ORM objects.
+    updated_ids = [item.id for item in updated]
+    submitted_ids = [item.id for item in newly_submitted]
+    remainder_ids = {key: item.id for key, item in receiving_remainders.items() if item is not None}
     db.commit()
-    for item in updated:
-        db.refresh(item)
+    saved = _reload_bulk_items(db, updated_ids, bool(submitted_ids))
+    if submitted_ids:
+        _log_manual_submitted_items([saved[key] for key in submitted_ids])
 
-    if newly_submitted:
-        _log_manual_submitted_items(newly_submitted)
-
+    # SQLAlchemy's identity map uses weak references. Keep the evidence in
+    # scope until ItemRead has checked the payment dates for the whole batch.
+    _evidence = preload_receipt_evidence(db, (
+        line.payment for item in saved.values() for line in item.payment_line_items if line.payment
+    ))
     return ItemBulkUpdateResponse(
-        items=updated,
-        receiving_remainder_ids={item_id: remainder_id for item_id, remainder_id in receiving_remainders.items()
-                                 if remainder_id is not None},
+        items=[saved[key] for key in updated_ids],
+        receiving_remainder_ids=remainder_ids,
     )
 
 
@@ -256,7 +279,7 @@ def bulk_delete_items(
         raise HTTPException(status_code=409, detail="Cannot delete lines linked to a payment. Update the payment on the Payments page first.")
     for item in items:
         db.delete(item)
-    _refresh_bfmr_tasks(db, [item.order_id for item in items])
+    refresh_order_tasks(db, [item.order_id for item in items])
     db.commit()
     return None
 
@@ -273,7 +296,7 @@ def split_item(item_id: int, data: ItemSplitRequest, db: Session = Depends(get_d
     if not item:
         raise HTTPException(status_code=404, detail="Item not found")
     new_item = split_item_record(db, item, data)
-    _refresh_bfmr_tasks(db, [item.order_id])
+    refresh_order_tasks(db, [item.order_id])
     db.commit()
     db.refresh(item)
     db.refresh(new_item)
@@ -480,7 +503,7 @@ def update_item(item_id: int, data: ItemUpdate, db: Session = Depends(get_db), _
             setattr(item, k, to_date_only(v) if v is not None else None)
         else:
             setattr(item, k, v)
-    _refresh_bfmr_tasks(db, [item.order_id])
+    refresh_order_tasks(db, [item.order_id])
     db.commit()
     db.refresh(item)
     return item
@@ -494,6 +517,6 @@ def delete_item(item_id: int, db: Session = Depends(get_db), _: User = Depends(g
     if item.payment_line_items:
         raise HTTPException(status_code=409, detail="Cannot delete a line linked to a payment. Update the payment on the Payments page first.")
     db.delete(item)
-    _refresh_bfmr_tasks(db, [item.order_id])
+    refresh_order_tasks(db, [item.order_id])
     db.commit()
     return None

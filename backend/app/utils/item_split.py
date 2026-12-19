@@ -10,6 +10,19 @@ from app.bg_reward_math import reward_share
 
 
 def split_item_record(db: Session, item: Item, data: ItemSplitRequest) -> Item:
+    new_item = prepare_item_split(item, data)
+    db.add(new_item)
+    db.flush()
+    if data.copy_tracking and not new_item.shipment_items:
+        # A standalone caller may have added the shipment by foreign key.
+        existing = db.query(ShipmentItem).filter(ShipmentItem.item_id == item.id).first()
+        if existing:
+            new_item.shipment_items.append(ShipmentItem(shipment_id=existing.shipment_id))
+    return new_item
+
+
+def prepare_item_split(item: Item, data: ItemSplitRequest) -> Item:
+    """Build a remainder from current relationships without needing a generated ID."""
     if item.payment_line_items:
         raise HTTPException(status_code=409, detail="Cannot split a line linked to a payment. Update the payment on the Payments page first.")
     qty = getattr(item, "quantity", 1)
@@ -50,18 +63,9 @@ def split_item_record(db: Session, item: Item, data: ItemSplitRequest) -> Item:
         scanned_at=None if data.split_off_status is not None else item.scanned_at,
         needs_review_at=to_date_only(now) if split_off_status == ItemStatus.NEEDS_REVIEW else None,
     )
-    db.add(new_item)
-    db.flush()
     if data.copy_tracking:
-        shipment_id = None
         for si in item.shipment_items or []:
             if si.shipment_id:
-                shipment_id = si.shipment_id
+                new_item.shipment_items.append(ShipmentItem(shipment_id=si.shipment_id))
                 break
-        if shipment_id is None:
-            existing = db.query(ShipmentItem).filter(ShipmentItem.item_id == item.id).first()
-            if existing:
-                shipment_id = existing.shipment_id
-        if shipment_id is not None:
-            db.add(ShipmentItem(shipment_id=shipment_id, item_id=new_item.id))
     return new_item
