@@ -21,7 +21,11 @@ for (const width of [1280, 390]) {
     await app.goto(`/duplicate-audit?order_id=${order.id}`)
     const region = app.getByRole('region', { name: `Order ${order.id}`, exact: true })
     await expect(region).toBeVisible()
-    const markPair = app.getByRole('button', { name: `Mark lines ${order.items.map(item => `#${item.id}`).join(', ')} as not duplicates`, exact: true })
+    // A review updates the rows, so PostgreSQL can return the same pair in either order.
+    const [first, second] = order.items.map(item => '#' + item.id)
+    const markPair = app.getByRole('button', {
+      name: new RegExp(`^Mark lines (${first}, ${second}|${second}, ${first}) as not duplicates$`),
+    })
     const endpoint = `**/api/orders/${order.id}/duplicate-audit/review`
     await app.route(endpoint, route => route.fulfill({ status: 500, json: { detail: 'Review could not be saved' } }))
     await markPair.click()
@@ -63,10 +67,12 @@ for (const width of [1280, 390]) {
     await app.getByRole('button', { name: `Restore lines #${order.items[1].id} to audit`, exact: true }).click()
     await expect(app.getByRole('button', { name: /Restore/ })).toHaveCount(0)
     await showCleared.uncheck()
-    await expect(app.getByRole('button', { name: `Mark lines ${order.items.map(item => `#${item.id}`).join(', ')} as not duplicates`, exact: true })).toBeVisible()
+    await expect(markPair).toBeVisible()
     const after = await data.get<Order>(`/orders/${order.id}`)
-    expect(after.items.map(item => [item.quantity, item.status, item.price_paid, item.price_sold]))
-      .toEqual(order.items.map(item => [item.quantity, item.status, item.price_paid, item.price_sold]))
+    const valuesById = (items: Order['items']) => Object.fromEntries(
+      items.map(item => [item.id, [item.quantity, item.status, item.price_paid, item.price_sold]])
+    )
+    expect(valuesById(after.items)).toEqual(valuesById(order.items))
   })
 
   test(`Duplicate audit shows full orders and evidence without editing at width ${width}`, async ({ app, data }, testInfo) => {

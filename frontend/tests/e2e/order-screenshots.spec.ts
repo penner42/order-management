@@ -17,7 +17,11 @@ test('screenshot history shows empty state, versions, image downloads, and error
   expect(await data.get(`/orders/${order.id}/screenshots`)).toEqual([])
   await app.goto('/')
   await app.getByLabel('Search orders', { exact: true }).fill(order.store_order_number!)
-  await app.getByRole('button', { name: 'Screenshot history', exact: true }).click()
+  // Wait for the debounced search to replace the initial page of results.
+  await expect(app.getByRole('region', { name: /^Order \d+$/ })).toHaveCount(1)
+  const history = app.getByRole('region', { name: `Order ${order.id}`, exact: true })
+    .getByRole('button', { name: 'Screenshot history', exact: true })
+  await history.click()
   const dialog = app.getByRole('dialog', { name: `Screenshot history · ${order.store_order_number}` })
   await expect(dialog.getByText(/No screenshots yet/)).toBeVisible()
   await dialog.getByRole('button', { name: 'Close', exact: true }).click()
@@ -32,7 +36,7 @@ test('screenshot history shows empty state, versions, image downloads, and error
     contentType: 'image/png',
     body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aP1sAAAAASUVORK5CYII=', 'base64'),
   }))
-  await app.getByRole('button', { name: 'Screenshot history', exact: true }).click()
+  await history.click()
   await expect(dialog.getByLabel('Screenshot version')).toHaveValue('2')
   await expect(dialog.getByRole('img')).toBeVisible()
   const download = app.waitForEvent('download')

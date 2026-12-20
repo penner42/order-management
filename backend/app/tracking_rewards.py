@@ -3,10 +3,10 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from sqlalchemy.orm import joinedload, object_session, selectinload
+from sqlalchemy.orm import object_session
 
 from app.bg_reward_math import tracking_key, tracking_credits, reward_share, ZERO
-from app.models import Item, Order, ReceivingReceiptCache, ShipmentItem, TrackingReward
+from app.models import Item, Order, ReceivingReceiptCache, Shipment, ShipmentItem, TrackingReward
 from app.utils.receiving_cache import decode, provider_identity
 
 
@@ -157,32 +157,54 @@ def order_reward_summaries(orders):
     db = object_session(orders[0])
     if db is None:
         return
-    group_ids = {o.buying_group_id for o in orders if o.buying_group and o.buying_group.api_framework == "buyinggroup"}
-    identities = {o.buying_group_id: provider_identity(o.buying_group) for o in orders if o.buying_group_id in group_ids}
-    rewards = db.query(TrackingReward).filter(TrackingReward.buying_group_id.in_(group_ids)).all() if group_ids else []
-    rewards = [r for r in rewards if r.provider_identity == identities.get(r.buying_group_id)]
-    by_alias = defaultdict(list)
-    for reward in rewards:
-        for alias in reward.aliases:
-            by_alias[reward.buying_group_id, alias].append(reward)
-    all_items = db.query(Item).join(Order).filter(Order.buying_group_id.in_(group_ids)).options(
-        joinedload(Item.order).joinedload(Order.buying_group),
-        selectinload(Item.shipment_items).joinedload(ShipmentItem.shipment),
-    ).all() if rewards else []
-    associated = defaultdict(list)
-    for item in all_items:
-        aliases = {tracking_key(item.receipt_tracking_number)}
-        aliases.update(tracking_key(si.shipment.tracking_number) for si in item.shipment_items if si.shipment)
-        linked_rewards = {r.id for alias in aliases for r in by_alias[item.order.buying_group_id, alias]}
-        for reward_id in linked_rewards:
-            associated[reward_id].append(item)
+    groups = {o.buying_group_id: o.buying_group for o in orders
+              if o.buying_group and o.buying_group.api_framework == "buyinggroup"}
     for order in orders:
-        summaries = []
-        for reward in rewards:
-            linked = associated[reward.id]
-            item_ids = [i.id for i in linked if i.order_id == order.id]
-            if item_ids:
-                summaries.append({"id": reward.id, "tracking_number": reward.tracking_number,
-                    "amount": reward.amount, "item_ids": item_ids,
-                    "shared_order_count": len({i.order_id for i in linked})})
-        order.tracking_rewards = summaries
+        order.tracking_rewards = []
+    if not groups:
+        return
+
+    identities = {gid: provider_identity(group) for gid, group in groups.items()}
+    rewards = {}
+    by_alias = defaultdict(set)
+    rows = db.query(
+        TrackingReward.id, TrackingReward.buying_group_id, TrackingReward.provider_identity,
+        TrackingReward.tracking_number, TrackingReward.amount, TrackingReward.aliases,
+    ).filter(TrackingReward.buying_group_id.in_(groups.keys()))
+    for reward in rows:
+        if reward.provider_identity != identities[reward.buying_group_id]:
+            continue
+        rewards[reward.id] = reward
+        for alias in reward.aliases:
+            by_alias[reward.buying_group_id, alias].add(reward.id)
+    if not rewards:
+        return
+
+    # Count distinct orders across the group, but keep line IDs only for this
+    # page. Both receipt and shipment aliases can point to the same reward.
+    page_ids = {o.id for o in orders}
+    linked_orders = defaultdict(set)
+    page_links = defaultdict(lambda: defaultdict(set))
+    links = (
+        db.query(Item.id, Item.order_id, Order.buying_group_id,
+                 Item.receipt_tracking_number, Shipment.tracking_number)
+        .select_from(Item).join(Order, Order.id == Item.order_id)
+        .outerjoin(ShipmentItem, ShipmentItem.item_id == Item.id)
+        .outerjoin(Shipment, Shipment.id == ShipmentItem.shipment_id)
+        .filter(Order.buying_group_id.in_({r.buying_group_id for r in rewards.values()}))
+    )
+    for item_id, order_id, group_id, receipt, shipment in links:
+        for alias in {tracking_key(receipt), tracking_key(shipment)}:
+            for reward_id in by_alias.get((group_id, alias), ()):
+                linked_orders[reward_id].add(order_id)
+                if order_id in page_ids:
+                    page_links[order_id][reward_id].add(item_id)
+
+    for order in orders:
+        for reward_id, item_ids in sorted(page_links[order.id].items()):
+            reward = rewards[reward_id]
+            order.tracking_rewards.append({
+                "id": reward_id, "tracking_number": reward.tracking_number,
+                "amount": reward.amount, "item_ids": sorted(item_ids),
+                "shared_order_count": len(linked_orders[reward_id]),
+            })

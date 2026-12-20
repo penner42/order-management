@@ -89,6 +89,12 @@ class TrackingRewardTests(unittest.TestCase):
         self.assertEqual(first.tracking_rewards[0].id, second.tracking_rewards[0].id)
         self.assertEqual(first.model_copy(update={"items": []}).tracking_rewards[0].amount, Decimal("0.05"))
         self.assertEqual(self.db.query(TrackingReward).count(), 1)
+        self.item.receipt_tracking_number = "Tr-ack"
+        self.db.commit()
+        order_reward_summaries([self.item.order])
+        summary, = self.item.order.tracking_rewards
+        self.assertEqual(summary["item_ids"], [self.item.id])
+        self.assertEqual(summary["shared_order_count"], 2)
         self.group.api_username = "another-account"
         order_reward_summaries([self.item.order])
         self.assertEqual(self.item.order.tracking_rewards, [])

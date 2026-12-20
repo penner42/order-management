@@ -95,3 +95,40 @@ class OrderShipmentTests(unittest.TestCase):
         for shipment in shipments:
             self.assertIsNotNone(shipment.shipment_items[0].item.payment_requested_at)
         self.assertEqual(self.page(order_status="personal").shipments_by_item, {})
+
+    def test_all_payment_states_skip_global_receipt_checks_but_keep_effective_status(self):
+        group = BuyingGroup(name="Group")
+        now = datetime.now(timezone.utc)
+        item = Item(order=Order(store=self.store, buying_group=group))
+        # A timestamp without a confirmed receipt must not count as received.
+        payment = Payment(buying_group=group, payment_requested_at=now,
+                          payment_sent_at=now, payment_received_at=now)
+        self.db.add(PaymentLineItem(item=item, payment=payment, amount=1))
+        self.db.commit()
+        self.db.expunge_all()
+        self.queries.clear()
+        page = self.page(status=["payment_requested", "payment_sent", "payment_received"])
+        self.assertEqual(page.total, 1)
+        line, = page.items[0].items
+        self.assertIsNotNone(line.payment_sent_at)
+        self.assertIsNone(line.payment_received_at)
+        self.assertFalse(any("FROM payments " in sql or "FROM monarch_payment_receipts" in sql
+                             for sql in self.queries))
+        self.assertEqual(self.page(status=["payment_received"]).total, 0)
+
+    def test_search_matches_once_and_group_options_ignore_only_group_filter(self):
+        a, b, c = [BuyingGroup(name=name) for name in ("A", "B", "C")]
+        for group in (a, b, c):
+            order = Order(store=self.store, buying_group=group,
+                          store_order_number="needle" if group is b else None)
+            self.db.add_all([Item(order=order, description="needle" if group is a else "other"),
+                             Item(order=order, description="extra")])
+        self.db.commit()
+        a_id, b_id = a.id, b.id
+        self.queries.clear()
+        result = self.page(search="needle", buying_group_id=[a_id])
+        self.assertCountEqual(result.available_buying_group_ids, [a_id, b_id])
+        self.assertEqual(result.total, 1)
+        self.assertEqual([i.description for i in result.items[0].items], ["needle"])
+        self.assertEqual(sum("LIKE" in sql for sql in self.queries), 2)
+        self.assertEqual(len(self.page(search="needle", buying_group_id=[b_id]).items[0].items), 2)

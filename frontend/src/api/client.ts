@@ -49,6 +49,12 @@ export class ApiError extends Error {
   constructor(message: string, public status: number, public detail?: unknown) { super(message); this.name = 'ApiError' }
 }
 
+// A speculative read must not outlive an edit made anywhere on the page.
+let mutationVersion = 0
+export function getMutationVersion() {
+  return mutationVersion
+}
+
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const token = getStoredToken()
   const headers: Record<string, string> = {
@@ -79,12 +85,13 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
     }
     throw new ApiError(formatApiErrorDetail(err, `Request failed (${res.status})`), res.status, (err as { detail?: unknown } | null)?.detail)
   }
+  if (options?.method && options.method !== 'GET') mutationVersion++
   if (res.status === 204) return undefined as T
   return res.json()
 }
 
 export const api = {
-  get: <T>(path: string) => request<T>(path),
+  get: <T>(path: string, signal?: AbortSignal) => request<T>(path, { signal }),
   post: <T>(path: string, body: unknown) =>
     request<T>(path, { method: 'POST', body: JSON.stringify(body) }),
   put: <T>(path: string, body: unknown) =>

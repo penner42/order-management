@@ -93,7 +93,10 @@ def _build_orders_query(
                 payment_filters.append(Payment.payment_requested_at.isnot(None))
             if "payment_sent" in payment_statuses:
                 payment_filters.append(Payment.payment_sent_at.isnot(None))
-            if "payment_received" in payment_statuses:
+            # Every payment has a requested date (migration 040). The requested
+            # branch already selects all linked orders. Still resolve effective
+            # receipt status for the returned lines in _materialize_orders.
+            if "payment_received" in payment_statuses and "payment_requested" not in payment_statuses:
                 received_ids = [p.id for p in db.query(Payment).filter(Payment.payment_received_at.isnot(None))
                     if p.effective_received_at is not None]
                 payment_filters.append(Payment.id.in_(received_ids))
@@ -225,32 +228,9 @@ def _build_orders_query(
         )
         search_item_match_pairs = set(by_item_desc_pairs.union(by_item_dollars_pairs).union(by_tracking_pairs).all())
 
-        # Orders to include: matched at order level OR at item/tracking level
-        by_item_desc = (
-            base_order.join(Item)
-            .filter(Item.description.isnot(None))
-            .filter(func.lower(Item.description).like(func.lower(term), escape=escape))
-            .with_entities(Order.id)
-            .distinct()
-        )
-        by_item_dollars = base_order.join(Item).filter(
-            or_(
-                cast(Item.price_paid, String).like(term, escape=escape),
-                cast(Item.price_sold, String).like(term, escape=escape),
-                cast(Item.shipping, String).like(term, escape=escape),
-                cast(Item.sales_tax, String).like(term, escape=escape),
-            )
-        ).with_entities(Order.id).distinct()
-        by_tracking = (
-            base_order.join(Item)
-            .join(ShipmentItem)
-            .join(Shipment)
-            .filter(Shipment.tracking_number.isnot(None))
-            .filter(func.lower(Shipment.tracking_number).like(func.lower(term), escape=escape))
-            .with_entities(Order.id)
-            .distinct()
-        )
-        search_ids = order_level_ids_subq.union(by_item_desc, by_item_dollars, by_tracking).subquery()
+        # Reuse the matches needed for line filtering. Running the unions again
+        # for group availability, count and page selection multiplies search work.
+        search_ids = search_order_level_ids.union(order_id for order_id, _ in search_item_match_pairs)
         q = q.filter(Order.id.in_(search_ids))
 
     return q, search_order_level_ids, search_item_match_pairs
@@ -270,7 +250,8 @@ def _materialize_orders(
         joinedload(Order.store_account),
         joinedload(Order.buying_group),
         selectinload(Order.bfmr_order_tasks),
-        selectinload(Order.items).selectinload(Item.payment_line_items).joinedload(PaymentLineItem.payment),
+        selectinload(Order.items).selectinload(Item.payment_line_items).joinedload(PaymentLineItem.payment)
+        .joinedload(Payment.monarch_receipt_link),
         selectinload(Order.order_payments).joinedload(OrderPaymentMethod.payment_method),
     )
     orders = q.all()
@@ -385,7 +366,7 @@ def list_orders_paged(
         db=db,
         order_status=order_status,
         status=status,
-        buying_group_id=buying_group_id,
+        buying_group_id=[],
         store_id=store_id,
         store_account_id=store_account_id,
         date_from=date_from,
@@ -397,23 +378,10 @@ def list_orders_paged(
 
     # Available BGs for the filter UI: same filters except buying_group_id, so options that
     # would yield zero results (given status/store/date/search) can be grayed out.
-    q_for_bgs, _, _ = _build_orders_query(
-        db=db,
-        order_status=order_status,
-        status=status,
-        buying_group_id=[],
-        store_id=store_id,
-        store_account_id=store_account_id,
-        date_from=date_from,
-        date_to=date_to,
-        date_from_utc=date_from_utc,
-        date_to_utc=date_to_utc,
-        search=search,
-    )
     available_buying_group_ids = [
         int(bg_id)
         for (bg_id,) in (
-            q_for_bgs.order_by(None)
+            q.order_by(None)
             .with_entities(Order.buying_group_id)
             .filter(Order.buying_group_id.isnot(None))
             .distinct()
@@ -422,6 +390,8 @@ def list_orders_paged(
         if bg_id is not None
     ]
 
+    if buying_group_id:
+        q = q.filter(Order.buying_group_id.in_(buying_group_id))
     if order_id is not None:
         q = q.filter(Order.id == order_id)
 
