@@ -256,36 +256,46 @@ def refresh(db: Session, group_id: int, result: PaymentFetch, provider_key: str,
 
 
 def group_sources(db, group_id):
-    if group_id in db.info.get("payment_sources_cache", {}):
-        return db.info["payment_sources_cache"][group_id]
     return db.query(PaymentSource).filter_by(buying_group_id=group_id).all()
 
 
+class ReceiptMatcher:
+    """Index a group's items and provider identities once per reconciliation."""
+
+    def __init__(self, sources, items):
+        self.source_ids = defaultdict(set)
+        self.items = defaultdict(list)
+        for source in sources:
+            if source.kind == "receipt":
+                self.source_ids[source.provider, source.payload.get("external_id")].add(source.id)
+        for item in items:
+            if item.status.value == "no_payment_necessary":
+                continue
+            tokens = {s.strip().casefold() for s in (item.receipt_id or "").replace(";", ",").split(",")}
+            tokens.discard("")
+            # Multiple receipt IDs on one local line require manual coverage.
+            if len(tokens) == 1:
+                self.items[tokens.pop()].append(item)
+
+    def matches(self, source):
+        raw_id = source.payload.get("external_id", source.external_id)
+        collisions = self.source_ids[source.provider, raw_id] - {source.id}
+        trackings = {t.casefold() for t in source.payload.get("tracking_numbers") or []}
+        out = []
+        for item in self.items.get(raw_id.casefold(), ()):
+            tracking = item.receipt_tracking_number
+            if collisions and (not tracking or tracking.casefold() not in trackings):
+                continue
+            if trackings and tracking and tracking.casefold() not in trackings:
+                continue
+            out.append({"receipt_source_id": source.id, "item_id": item.id,
+                "quantity": item.quantity, "amount": str(item_payable(item))})
+        return out
+
+
 def receipt_matches(db, source):
-    items = db.info.get("payment_items_cache", {}).get(source.buying_group_id)
-    if items is None:
-        items = db.query(Item).join(Order).filter(Order.buying_group_id == source.buying_group_id).all()
-    raw_id = source.payload.get("external_id", source.external_id)
-    collisions = any(s.kind == "receipt" and s.id != source.id and s.provider == source.provider
-        and s.payload.get("external_id") == raw_id for s in group_sources(db, source.buying_group_id))
-    out = []
-    for item in items:
-        if item.status.value == "no_payment_necessary":
-            continue
-        tokens = {(s or "").strip().casefold() for s in (item.receipt_id or "").replace(";", ",").split(",")}
-        if raw_id.casefold() not in tokens:
-            continue
-        # Multiple receipt IDs on one local line are ambiguous: let the user split coverage.
-        if len(tokens - {""}) != 1:
-            continue
-        trackings = source.payload.get("tracking_numbers") or []
-        if collisions and (not item.receipt_tracking_number or item.receipt_tracking_number.casefold() not in {t.casefold() for t in trackings}):
-            continue
-        if trackings and item.receipt_tracking_number and item.receipt_tracking_number.casefold() not in {t.casefold() for t in trackings}:
-            continue
-        out.append({"receipt_source_id": source.id, "item_id": item.id,
-            "quantity": item.quantity, "amount": str(item_payable(item))})
-    return out
+    items = db.query(Item).join(Order).filter(Order.buying_group_id == source.buying_group_id).all()
+    return ReceiptMatcher(group_sources(db, source.buying_group_id), items).matches(source)
 
 
 def suggested_allocations(db, review, receipt):
@@ -307,13 +317,24 @@ def suggested_allocations(db, review, receipt):
 
 
 def outstanding_corrections(db, group_id):
-    result = []
     receipts = [s for s in group_sources(db, group_id) if s.kind == "receipt"]
+    coverage = defaultdict(list)
+    applied = defaultdict(list)
+    ids = [r.id for r in receipts]
+    for row in db.query(PaymentCoverage).filter(PaymentCoverage.receipt_source_id.in_(ids)).order_by(PaymentCoverage.id):
+        coverage[row.receipt_source_id].append(row)
+    for row in db.query(PaymentCorrection).filter(PaymentCorrection.receipt_source_id.in_(ids)):
+        applied[row.receipt_source_id].append(row)
+    return receipt_corrections(db, receipts, coverage, applied)
+
+
+def receipt_corrections(db, receipts, coverage_by_receipt, corrections_by_receipt):
+    result = []
     for receipt in receipts:
-        coverage = db.query(PaymentCoverage).filter_by(receipt_source_id=receipt.id).order_by(PaymentCoverage.id).all()
+        coverage = coverage_by_receipt[receipt.id]
         if not coverage:
             continue
-        applied = db.query(PaymentCorrection).filter_by(receipt_source_id=receipt.id).all()
+        applied = corrections_by_receipt[receipt.id]
         covered = sum((c.amount for c in coverage), ZERO) + sum((c.amount for c in applied), ZERO)
         current = ZERO if receipt.payload.get("void") else money(receipt.payload["amount"])
         baseline = coverage[0].snapshot

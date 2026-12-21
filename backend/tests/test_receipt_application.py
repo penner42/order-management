@@ -9,10 +9,12 @@ from sqlalchemy.orm import Session
 from app.database import Base
 from app.models import (
     BfmrOrderTask, BuyingGroup, Item, MonarchConfirmation, MonarchDeposit,
-    MonarchPaymentReceipt, Order, Payment, PaymentLineItem,
+    MonarchPaymentReceipt, Order, Payment, PaymentCoverage, PaymentLineItem,
     ReceivingReviewPending, Shipment, ShipmentItem, Store,
 )
 from app.models.item import ItemStatus
+from app.payment_evidence import PaymentEvidence, PaymentFetch, ReceiptEvidence
+from app.payment_review import refresh
 from app.routers.items import bulk_update_items
 from app.schemas.item import ItemBulkUpdateRequest
 
@@ -63,6 +65,54 @@ class ReceiptApplicationTests(unittest.TestCase):
         self.assertEqual([item.id for item in result.items], ids)
         self.assertTrue(all(item.status == ItemStatus.SCANNED for item in result.items))
         self.assertFalse(result.receiving_remainder_ids)
+
+    def import_payments(self, payments, receipts):
+        self.db.get(BuyingGroup, 1).api_framework = "parsefile"
+        self.db.flush()
+        now = datetime(2026, 2, 1, tzinfo=timezone.utc)
+        evidence = [PaymentEvidence(external_id=f"P{i}", status="PAID", created_at=now,
+                                    sequence=i, amount=amount, receipt_ids=ids)
+                    for i, (amount, ids) in enumerate(payments)]
+        refresh(self.db, 1, PaymentFetch(evidence, receipts), "parsefile", automate=True)
+
+    def test_rematch_batches_history_and_links_newly_scanned_items(self):
+        self.lines(37)
+        self.apply([self.scan(i) for i in range(1, 37)])
+        ids = [f"receipt-{i}" for i in range(1, 38)]
+        payments = [(60, ids[i:i+6]) for i in range(0, 36, 6)] + [(10, ids[-1:])]
+        self.import_payments(payments, [ReceiptEvidence(external_id=rid, amount=10, quantity=1) for rid in ids])
+
+        result = self.apply([self.scan(37)])
+        self.assertLessEqual(len(self.reads), 22, self.reads)
+        self.assertEqual(result.items[0].payment_id, self.db.query(Payment).filter_by(payment_id="P6").one().id)
+        self.assertEqual(self.db.query(PaymentCoverage).count(), 37)
+        self.assertTrue(all(not p.sync_issues for p in self.db.query(Payment)))
+
+    def test_reassignment_releases_capacity_once_in_payment_order(self):
+        self.lines(1)
+        self.apply([self.scan(1)])
+        self.import_payments([(10, ["receipt-1"]), (10, ["new"]), (10, ["new"])], [
+            ReceiptEvidence(external_id=rid, amount=10, quantity=1) for rid in ("receipt-1", "new")
+        ])
+        self.apply([{"item_id": 1, "receipt_id": " NEW ; new "}])
+        payment = self.db.query(Payment).filter_by(payment_id="P1").one()
+        self.assertEqual(self.db.query(PaymentCoverage).one().payment_id, payment.id)
+        self.assertEqual(self.db.query(PaymentLineItem).one().payment_id, payment.id)
+
+    def test_overlapping_receipts_require_tracking_and_cannot_double_allocate(self):
+        self.lines(4)
+        receipts = [ReceiptEvidence(external_id="same", identity_key=key, tracking_numbers=["TRACK"],
+                                    quantity=1, amount=10) for key in ("first", "second")]
+        receipts.append(ReceiptEvidence(external_id="other", quantity=1, amount=10))
+        self.import_payments([(20, ["first", "second", "other"])], receipts)
+        self.apply([
+            {**self.scan(1), "receipt_id": "Same", "receipt_tracking_number": "track"},
+            {**self.scan(2), "receipt_id": "same"},
+            {**self.scan(3), "receipt_id": "same, other", "receipt_tracking_number": "TRACK"},
+            {**self.scan(4), "receipt_id": "other"},
+        ])
+        self.assertEqual(sorted(c.item_id for c in self.db.query(PaymentCoverage)), [1, 4])
+        self.assertEqual(self.db.query(Payment).one().sync_issues, [])
 
     def test_batched_splits_keep_tracking_and_bfmr_totals(self):
         self.lines(20, quantity=5, group=2)

@@ -1188,14 +1188,30 @@ export default function Orders({ duplicateAudit = false }: { duplicateAudit?: bo
     }
   }
 
+  const removeDeletedItems = (itemIds: number[]) => {
+    const deleted = new Set(itemIds)
+    setOrders(prev => prev.map(order => {
+      if (!order.items.some(item => deleted.has(item.id))) return order
+      return { ...order, items: order.items.filter(item => !deleted.has(item.id)) }
+    }))
+    setSelectedItemIds(prev => new Set([...prev].filter(id => !deleted.has(id))))
+    function withoutDeleted<T>(prev: Record<number, T>) {
+      const next = { ...prev }
+      for (const id of deleted) delete next[id]
+      return next
+    }
+    setItemEdits(withoutDeleted)
+    setTrackingEdits(withoutDeleted)
+    setShipmentsByItem(withoutDeleted)
+    // Reconcile counts and paging with the filters active when the delete finished.
+    setRefreshVersion(v => v + 1)
+  }
+
   const deleteItem = async (itemId: number) => {
     setDeletingItemId(itemId)
     try {
       await api.delete(`/items/${itemId}`)
-      applyOrdersPage(await api.get<OrderListPage>(ordersPath))
-      setSelectedItemIds((prev) => { const next = new Set(prev); next.delete(itemId); return next })
-      setItemEdits((prev) => { const next = { ...prev }; delete next[itemId]; return next })
-      setTrackingEdits((prev) => { const next = { ...prev }; delete next[itemId]; return next })
+      removeDeletedItems([itemId])
     } catch (e) {
       setTrackingSubmitAlert(e instanceof Error ? e.message : 'Request failed')
     } finally {
@@ -1207,23 +1223,7 @@ export default function Orders({ duplicateAudit = false }: { duplicateAudit?: bo
     if (itemIds.length === 0) return
     try {
       await api.post('/items/bulk-delete', { item_ids: itemIds })
-      applyOrdersPage(await api.get<OrderListPage>(ordersPath))
-      const idSet = new Set(itemIds)
-      setSelectedItemIds((prev) => {
-        const next = new Set(prev)
-        idSet.forEach((id) => next.delete(id))
-        return next
-      })
-      setItemEdits((prev) => {
-        const next = { ...prev }
-        idSet.forEach((id) => delete next[id])
-        return next
-      })
-      setTrackingEdits((prev) => {
-        const next = { ...prev }
-        idSet.forEach((id) => delete next[id])
-        return next
-      })
+      removeDeletedItems(itemIds)
     } catch (e) {
       setTrackingSubmitAlert(e instanceof Error ? e.message : 'Request failed')
     }
@@ -1385,6 +1385,7 @@ export default function Orders({ duplicateAudit = false }: { duplicateAudit?: bo
 
   const rangeLabel = useMemo(() => {
     if (totalOrders === 0) return '0 of 0'
+    if (visibleOrders.length === 0) return ''
     if (perPage === 0) return `1–${totalOrders} of ${totalOrders}`
     const start = (page - 1) * perPage + 1
     const end = Math.min(totalOrders, start + visibleOrders.length - 1)
@@ -2153,7 +2154,12 @@ export default function Orders({ duplicateAudit = false }: { duplicateAudit?: bo
         </div>
         {visibleOrders.length === 0 ? (
           <div className="bg-white dark:bg-gray-800 rounded-xl border border-brand-200/80 dark:border-gray-700 py-12 text-center text-ink-muted">
-            {loading ? 'Loading orders…' : loadError ? 'Orders could not be loaded.' : duplicateAudit ? (showCleared ? 'No duplicate audit orders match these filters.' : 'No potentially duplicate orders match these filters.') : 'No orders yet. Create one to get started.'}
+            {loading ? 'Loading orders…'
+              : loadError ? 'Orders could not be loaded.'
+              : duplicateAudit ? (showCleared ? 'No duplicate audit orders match these filters.' : 'No potentially duplicate orders match these filters.')
+              : hasActiveFilters ? 'No line items match these filters.'
+              : orderId || totalOrders > 0 ? 'No line items to show.'
+              : 'No orders yet. Create one to get started.'}
           </div>
         ) : (
           <OrderWindow orders={visibleOrders} mobile={mobile} renderOrder={renderOrder} />

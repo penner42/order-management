@@ -6,13 +6,13 @@ import logging
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import event
+from sqlalchemy import event, or_
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.orm import Session, object_session, selectinload
+from sqlalchemy.orm import Session, joinedload, object_session, selectinload
 
 from app.models import (BrowserImportLog, BuyingGroup, Item, Order, Payment, PaymentLineItem,
     PaymentSource, PaymentReview, PaymentCoverage, PaymentCorrection, MonarchPaymentReceipt)
-from app.payment_totals import item_allocated, payment_amount
+from app.payment_totals import payment_amount
 
 CUTOFF = datetime(2026, 1, 1, tzinfo=timezone.utc)
 ZERO = Decimal("0.00")
@@ -82,32 +82,97 @@ def receipt_conflict(payment):
                for row in evidence["payments"]))
 
 
-def _replace_allocations(db, payment, allocations):
+class _AllocationBalances:
+    """Balances for a locked reconciliation, including earlier payments in this pass."""
+
+    def __init__(self, db, receipts, item_ids):
+        self.receipts = receipts
+        receipt_ids = [r.id for r in receipts]
+        self._corrections_checked = False
+        self.by_receipt = defaultdict(list)
+        self.by_item = defaultdict(list)
+        self.by_payment = defaultdict(list)
+        self.lines = defaultdict(dict)
+        self.corrections = defaultdict(list)
+        self.receipt_corrections = defaultdict(list)
+        # Count other groups' allocations too if an order has changed groups.
+        coverage = db.query(PaymentCoverage).filter(or_(
+            PaymentCoverage.receipt_source_id.in_(receipt_ids), PaymentCoverage.item_id.in_(item_ids),
+        )).order_by(PaymentCoverage.id)
+        for row in coverage:
+            self.add_coverage(row)
+        for line in db.query(PaymentLineItem).filter(PaymentLineItem.item_id.in_(item_ids)):
+            self.lines[line.item_id][line.payment_id] = line.amount
+        for row in db.query(PaymentCorrection).filter(or_(
+            PaymentCorrection.receipt_source_id.in_(receipt_ids), PaymentCorrection.item_id.in_(item_ids),
+        )):
+            self.add_correction(row)
+
+    def add_correction(self, row):
+        self._corrections_checked = False
+        self.corrections[row.item_id].append(row)
+        self.receipt_corrections[row.receipt_source_id].append(row)
+
+    def add_coverage(self, row):
+        self._corrections_checked = False
+        self.by_receipt[row.receipt_source_id].append(row)
+        self.by_item[row.item_id].append(row)
+        self.by_payment[row.payment_id].append(row)
+
+    def remove_payment(self, payment):
+        self._corrections_checked = False
+        for row in self.by_payment.pop(payment.id, []):
+            self.by_receipt[row.receipt_source_id].remove(row)
+            self.by_item[row.item_id].remove(row)
+        for line in payment.line_items:
+            self.lines[line.item_id].pop(payment.id, None)
+
+    def allocated_elsewhere(self, item_id, payment_id):
+        lines = sum((v for pid, v in self.lines[item_id].items() if pid != payment_id), ZERO)
+        return lines + sum((c.amount for c in self.corrections[item_id] if c.payment_id != payment_id), ZERO)
+
+    def outstanding(self, db):
+        from app.payment_review import receipt_corrections
+        # A clean history stays clean until coverage or a correction changes.
+        if self._corrections_checked:
+            return []
+        pending = receipt_corrections(db, self.receipts, self.by_receipt, self.receipt_corrections)
+        self._corrections_checked = not pending
+        return pending
+
+
+def _replace_allocations(db, payment, allocations, balances=None):
     # Keep receipt baselines for installment/revision accounting.
     snapshots = {c.receipt_source_id: c.snapshot for c in db.query(PaymentCoverage).filter_by(payment_id=payment.id)}
-    db.query(PaymentCoverage).filter_by(payment_id=payment.id).delete(synchronize_session=False)
+    if balances is not None:
+        balances.remove_payment(payment)
+    db.query(PaymentCoverage).filter_by(payment_id=payment.id).delete(synchronize_session="fetch")
     payment.line_items.clear()
     db.flush()
     grouped = defaultdict(lambda: ZERO)
     for a in allocations:
         receipt = db.get(PaymentSource, a["receipt_source_id"])
         grouped[a["item_id"]] += Decimal(str(a["amount"]))
-        db.add(PaymentCoverage(receipt_source_id=receipt.id, payment_id=payment.id,
+        coverage = PaymentCoverage(receipt_source_id=receipt.id, payment_id=payment.id,
             item_id=a["item_id"], amount=Decimal(str(a["amount"])), quantity=a["quantity"],
-            snapshot=snapshots.get(receipt.id, receipt.payload)))
+            snapshot=snapshots.get(receipt.id, receipt.payload))
+        db.add(coverage)
+        if balances is not None:
+            balances.add_coverage(coverage)
     for item_id, value in grouped.items():
         payment.line_items.append(PaymentLineItem(item_id=item_id, amount=value))
+        if balances is not None:
+            balances.lines[item_id][payment.id] = value
     db.flush()
 
 
-def _validate_allocations(db, payment, allocations):
+def _validate_allocations(db, payment, allocations, review, balances):
     from app.payment_review import item_payable
     if len({(a["receipt_source_id"], a["item_id"]) for a in allocations}) != len(allocations):
         raise HTTPException(400, "Each receipt/item allocation must be unique.")
     amounts = defaultdict(lambda: ZERO)
     quantities = {}
     receipts = defaultdict(list)
-    review = db.query(PaymentReview).filter_by(payment_id=payment.id).one()
     for a in allocations:
         receipt = db.get(PaymentSource, a["receipt_source_id"])
         item = db.get(Item, a["item_id"])
@@ -125,11 +190,11 @@ def _validate_allocations(db, payment, allocations):
         receipts[receipt.id].append(a)
     for rid, lines in receipts.items():
         receipt = db.get(PaymentSource, rid)
-        prior = db.query(PaymentCoverage).filter(PaymentCoverage.receipt_source_id == rid,
-            PaymentCoverage.payment_id != payment.id).all()
+        coverage = balances.by_receipt[rid]
+        prior = [c for c in coverage if c.payment_id != payment.id]
         other = sum((Decimal(c.amount) for c in prior), ZERO)
         # Revisions are kept separate from installment principal.
-        first_coverage = db.query(PaymentCoverage).filter_by(receipt_source_id=rid).order_by(PaymentCoverage.id).first()
+        first_coverage = coverage[0] if coverage else None
         baseline = Decimal(str(first_coverage.snapshot["amount"])) if first_coverage else Decimal(str(receipt.payload["amount"]))
         if sum((Decimal(str(a["amount"])) for a in lines), ZERO) + other > baseline:
             raise HTTPException(400, "Allocations exceed the receipt balance.")
@@ -140,19 +205,19 @@ def _validate_allocations(db, payment, allocations):
             raise HTTPException(400, "Installments must preserve the receipt's item quantities.")
     for iid, value in amounts.items():
         item = db.get(Item, iid)
-        existing = {(c.receipt_source_id, c.item_id): c.quantity for c in db.query(PaymentCoverage).filter(
-            PaymentCoverage.item_id == iid, PaymentCoverage.payment_id != payment.id)}
+        existing = {(c.receipt_source_id, c.item_id): c.quantity for c in balances.by_item[iid]
+                    if c.payment_id != payment.id}
         existing.update({key: qty for key, qty in quantities.items() if key[1] == iid})
         if sum(existing.values()) > item.quantity:
             raise HTTPException(400, "Item quantity is already allocated to another receipt.")
         # Signed corrections on this payment also consume or release local capacity.
         correction = sum((Decimal(c.amount) for c in payment.corrections if c.item_id == iid), ZERO)
-        if value + correction > item_payable(item) - item_allocated(db, iid, payment.id):
+        if value + correction > item_payable(item) - balances.allocated_elsewhere(iid, payment.id):
             raise HTTPException(400, "Allocations exceed the item's remaining payout.")
 
 
-def _automatic_allocations(db, review):
-    from app.payment_review import receipt_matches, money
+def _automatic_allocations(db, review, balances, matcher):
+    from app.payment_review import money
     payment, source = db.get(Payment, review.payment_id), review.source
     payload = source.payload
     if not source.present or payload.get("void") or not payload.get("status_known", True):
@@ -175,10 +240,13 @@ def _automatic_allocations(db, review):
         sum((money(r.payload["amount"]) for r in receipts), ZERO) != money(payload["amount"])):
         return []
     result = []
+    accepted_items = set()
+    accepted_receipts = set()
+    allocated = sum((Decimal(c.amount) for c in payment.corrections), ZERO)
     for receipt in receipts:
         if not receipt.payload.get("verified", True):
             continue
-        matches = receipt_matches(db, receipt)
+        matches = matcher.matches(receipt)
         qty = receipt.payload.get("quantity")
         if not matches or qty is None or sum(a["quantity"] for a in matches) != qty:
             continue
@@ -194,41 +262,47 @@ def _automatic_allocations(db, review):
             used += value
             if value > 0:
                 proposal.append({**a, "amount": str(value)})
+        # Only overlapping proposals can change a previously checked receipt
+        # balance or item capacity. Always check the cumulative payment total.
+        item_ids = {a["item_id"] for a in proposal}
+        overlaps = receipt.id in accepted_receipts or not accepted_items.isdisjoint(item_ids)
         try:
-            _validate_allocations(db, payment, result + proposal)
+            _validate_allocations(db, payment, result + proposal if overlaps else proposal, review, balances)
         except HTTPException:
             continue
-        corrections = sum((Decimal(c.amount) for c in payment.corrections), ZERO)
-        if sum((money(a["amount"]) for a in result + proposal), ZERO) + corrections <= payment_amount(payment):
+        proposed = sum((money(a["amount"]) for a in proposal), ZERO)
+        if allocated + proposed <= payment_amount(payment):
             result.extend(proposal)
+            allocated += proposed
+            accepted_items.update(item_ids)
+            accepted_receipts.add(receipt.id)
     return result
 
 
 def reconcile_group(db, group_id):
-    from app.payment_review import lock_group
+    from app.payment_review import lock_group, order_key, when, ReceiptMatcher
     db.flush()
     lock_group(db, group_id)
-    db.info["payment_sources_cache"] = {group_id: db.query(PaymentSource).filter_by(buying_group_id=group_id).populate_existing().all()}
-    db.info["payment_items_cache"] = {group_id: db.query(Item).join(Order).filter(Order.buying_group_id == group_id).populate_existing().all()}
-    try:
-        return _reconcile_group(db, group_id)
-    finally:
-        db.info.pop("payment_sources_cache", None)
-        db.info.pop("payment_items_cache", None)
-
-
-def _reconcile_group(db, group_id):
-    from app.payment_review import lock_group, order_key, when
-    lock_group(db, group_id)
+    sources = db.query(PaymentSource).filter_by(buying_group_id=group_id).populate_existing().all()
+    items = (db.query(Item).join(Order).filter(Order.buying_group_id == group_id)
+             .options(joinedload(Item.order).load_only(Order.buying_group_id))
+             .populate_existing().all())
+    matcher = ReceiptMatcher(sources, items)
+    receipts = [s for s in sources if s.kind == "receipt"]
+    available = {(r.provider, r.external_id) for r in receipts if r.present}
     reviews = db.query(PaymentReview).join(PaymentSource).filter(PaymentSource.buying_group_id == group_id).all()
     linked = {r.payment_id for r in reviews if r.payment_id}
+    payments = {p.id: p for p in db.query(Payment).filter(Payment.id.in_(linked))
+                .options(selectinload(Payment.line_items), selectinload(Payment.corrections))
+                .order_by(Payment.id).with_for_update().populate_existing()}
+    balances = _AllocationBalances(db, receipts, [i.id for i in items])
     for review in sorted(reviews, key=lambda r: order_key(r.source)):
         source, p = review.source, review.source.payload
         dates = [d for k in ("created_at", "sent_at") if (d := when(p.get(k)))]
         active = any(d >= CUTOFF for d in dates)
         if review.payment_id is None and (not active or p.get("currency") != "USD"):
             continue
-        payment = db.get(Payment, review.payment_id) if review.payment_id else None
+        payment = payments.get(review.payment_id)
         if payment is None:
             # Require a unique reference AND total; never merge by amount alone.
             candidates = [q for q in db.query(Payment).filter_by(buying_group_id=group_id, ledger_state="legacy")
@@ -248,12 +322,13 @@ def _reconcile_group(db, group_id):
                 db.flush()
             review.payment_id = payment.id
             linked.add(payment.id)
-        db.flush()
-        db.query(Payment).filter_by(id=payment.id).with_for_update().populate_existing().one()
+            db.flush()
+            db.query(Payment).filter_by(id=payment.id).with_for_update().populate_existing().one()
         if (payment.allocation_details or {}).get("source_revision") != source.revision:
             payment.allocation_version += 1
             payment.allocation_details = {**(payment.allocation_details or {}), "source_revision": source.revision}
-        receipt_ids = set(review.content.get("receipt_ids", [])) | {c.receipt_source_id for c in db.query(PaymentCoverage).filter_by(payment_id=payment.id)}
+        coverage = balances.by_payment[payment.id]
+        receipt_ids = set(review.content.get("receipt_ids", [])) | {c.receipt_source_id for c in coverage}
         receipt_revisions = {str(rid): [r.revision, r.present] for rid in receipt_ids if (r := db.get(PaymentSource, rid))}
         details = dict(payment.allocation_details or {})
         if details.get("receipt_revisions_seen") != receipt_revisions:
@@ -277,11 +352,8 @@ def _reconcile_group(db, group_id):
         if not p.get("history_complete", True):
             issues.append("Source history is incomplete.")
         explicit = p.get("receipt_ids")
-        if explicit is not None:
-            available = {r.external_id for r in db.info.get("payment_sources_cache", {}).get(group_id, [])
-                if r.kind == "receipt" and r.provider == source.provider and r.present}
-            if any(rid not in available for rid in explicit):
-                issues.append("Source references receipts absent from the available history.")
+        if explicit is not None and any((source.provider, rid) not in available for rid in explicit):
+            issues.append("Source references receipts absent from the available history.")
         if not p.get("created_at"):
             issues.append("Source request date is unavailable; sent date is used for display.")
         if payment.allocation_manual:
@@ -293,17 +365,16 @@ def _reconcile_group(db, group_id):
                 issues.append("Receipt evidence changed after allocation edits; verify retained allocations.")
         elif source.present and not p.get("void"):
             if p.get("history_complete", True):
-                _carry_receipt_corrections(db, review, reviews)
-            coverage = db.query(PaymentCoverage).filter_by(payment_id=payment.id).all()
+                _carry_receipt_corrections(db, review, reviews, balances)
             revised = (bool(coverage) and not p.get("history_complete", True)) or any((r := db.get(PaymentSource, c.receipt_source_id)) and
                 (not r.present or r.payload.get("void") or Decimal(str(r.payload["amount"])) != Decimal(str(c.snapshot["amount"])))
                 for c in coverage)
-            allocations = (payment.allocation_details or {}).get("allocations", []) if revised else _automatic_allocations(db, review)
+            allocations = (payment.allocation_details or {}).get("allocations", []) if revised else _automatic_allocations(db, review, balances, matcher)
             if any(not db.get(PaymentSource, c.receipt_source_id).present for c in coverage):
                 issues.append("Covered receipt is missing; original coverage was preserved.")
             previous = (payment.allocation_details or {}).get("allocations", [])
             if allocations != previous:
-                _replace_allocations(db, payment, allocations)
+                _replace_allocations(db, payment, allocations, balances)
                 payment.allocation_details = {**(payment.allocation_details or {}), "allocations": allocations}
                 payment.allocation_version += 1
             review.confirmed_revision = source.revision
@@ -311,18 +382,17 @@ def _reconcile_group(db, group_id):
             issues.append("Item allocations do not yet reconcile to the source payment.")
         payment.sync_issues = list(dict.fromkeys(issues))
         db.flush()
-    from app.payment_review import outstanding_corrections
-    for correction in outstanding_corrections(db, group_id):
+    for correction in balances.outstanding(db):
         if Decimal(correction["amount"]):
             origin = db.get(Payment, correction["origin_payment_id"])
             issue = f"Pending receipt correction {correction['external_id']}: ${correction['amount']}. A later payment or manual allocation review is needed."
             origin.sync_issues = list(origin.sync_issues or []) + [issue]
 
 
-def _carry_receipt_corrections(db, review, reviews):
-    from app.payment_review import outstanding_corrections, review_created, when, order_key
+def _carry_receipt_corrections(db, review, reviews, balances):
+    from app.payment_review import review_created, when, order_key
     payment = db.get(Payment, review.payment_id)
-    for correction in outstanding_corrections(db, review.source.buying_group_id):
+    for correction in balances.outstanding(db):
         if not correction["present"] or not Decimal(correction["amount"]):
             continue
         eligible = [r for r in reviews if r.source.provider == correction["provider"] and r.source.present
@@ -344,9 +414,11 @@ def _carry_receipt_corrections(db, review, reviews):
             value = delta-used if n == len(weights)-1 else (delta*Decimal(weight["amount"])/total).quantize(Decimal('0.01'))
             used += value
             if value:
-                payment.corrections.append(PaymentCorrection(receipt_source_id=correction["receipt_source_id"],
+                row = PaymentCorrection(receipt_source_id=correction["receipt_source_id"],
                     origin_payment_id=correction["origin_payment_id"], item_id=weight["item_id"], amount=value,
-                    explanation="Receipt value changed in group history", source_revision=correction["revision"]))
+                    explanation="Receipt value changed in group history", source_revision=correction["revision"])
+                payment.corrections.append(row)
+                balances.add_correction(row)
         payment.allocation_version += 1
         db.flush()
 
@@ -386,7 +458,11 @@ def adjust(db, payment_id, body, *, reset=False):
         if not body.note.strip():
             raise HTTPException(400, "Explain the allocation adjustment.")
         allocations = [a.model_dump(mode="json") for a in body.allocations]
-        _validate_allocations(db, payment, allocations)
+        review = db.query(PaymentReview).filter_by(payment_id=payment.id).one()
+        receipt_ids = {a["receipt_source_id"] for a in allocations}
+        receipts = db.query(PaymentSource).filter(PaymentSource.id.in_(receipt_ids)).all()
+        balances = _AllocationBalances(db, receipts, {a["item_id"] for a in allocations})
+        _validate_allocations(db, payment, allocations, review, balances)
         total = sum((Decimal(a["amount"]) for a in allocations), ZERO) + body.historical_amount + body.adjustment_amount
         total += sum((Decimal(c.amount) for c in payment.corrections), ZERO)
         if total < 0 or total > payment_amount(payment):
@@ -394,7 +470,6 @@ def adjust(db, payment_id, body, *, reset=False):
         _replace_allocations(db, payment, allocations)
         payment.allocation_manual = True
         payment.allocation_details = {**body.model_dump(mode="json", exclude={"version"}), "history": history}
-        review = db.query(PaymentReview).filter_by(payment_id=payment.id).one()
         review.confirmed_revision = review.source.revision
     payment.allocation_version += 1
     reconcile_group(db, payment.buying_group_id)
