@@ -181,6 +181,58 @@ class ReceiptDetailsTests(unittest.TestCase):
         self.assertEqual({m.received_ext_total for m in result.matches}, {Decimal("199.00"), Decimal("198.00")})
         self.assertEqual(sum(m.amount_discrepancy for m in result.matches), 1)
 
+    def test_repeated_product_lines_update_one_scanned_item_once(self):
+        self.laptop()
+        self.item.status = ItemStatus.SCANNED
+        self.item.price_sold = Decimal("49.00")
+        self.item.receipt_id = "R1"
+        self.item.receipt_tracking_number = "TRACK"
+        self.item.receipt_upc = "199764359179"
+        self.item.reward = Decimal("0.03")
+        self.db.commit()
+        lines = [self.product(price="49.00"), self.product(price="49.00")]
+        result = self.check(lines, reward="0.05")
+        receiving.save_receiving_review_pending(self.db, result.session_payload, review_inputs=result.review_inputs)
+        match, = result.matches
+        self.assertTrue(match.update_receipt_only)
+        self.assertEqual((match.quantity, match.received_ext_total, match.reward),
+                         (2, Decimal("98.00"), Decimal("0.05")))
+        bulk_update_items(ItemBulkUpdateRequest(updates=[ItemBulkUpdateEntry(
+            item_id=match.item_id, receipt_id=match.receipt_id, receipt_tracking_number=match.tracking_number,
+            reward=match.reward, receipt_upc=match.receipt_upc,
+        )]), db=self.db, _=None)
+        receiving.prune_receiving_review_pending(
+            self.db, buying_group_id=self.group.id, item_ids=[match.item_id])
+        for _ in range(2):
+            self.assertEqual(receiving.list_receiving_review_pending_payloads(self.db), [])
+        self.assertEqual((self.item.status, self.item.quantity, self.item.price_sold, self.item.reward),
+                         (ItemStatus.SCANNED, 2, Decimal("49.00"), Decimal("0.05")))
+        self.assertEqual(self.check(lines, reward="0.05").matches, [])
+        changed, = self.check(lines, reward="0.07").matches
+        self.assertEqual(changed.reward, Decimal("0.07"))
+
+    def test_repeated_product_lines_do_not_force_a_split_on_first_scan(self):
+        self.laptop()
+        match, = self.check([self.product(), self.product()], reward="0.05").matches
+        self.assertEqual((match.quantity, match.reward), (2, Decimal("0.05")))
+        self.assertIsNone(match.split_keep_quantity)
+
+    def test_repeated_product_lines_keep_separate_order_item_shares(self):
+        self.laptop()
+        self.item.quantity = 1
+        self.db.add(Item(order_id=self.item.order_id, description=self.item.description,
+                         quantity=1, price_sold=self.item.price_sold, status=ItemStatus.SUBMITTED,
+                         shipment_items=[ShipmentItem(shipment_id=self.item.shipment_items[0].shipment_id)]))
+        self.db.commit()
+        lines = [self.product(), self.product()]
+        matches = self.check(lines, reward="0.05").matches
+        self.assertEqual([m.reward for m in matches], [Decimal("0.02"), Decimal("0.03")])
+        bulk_update_items(ItemBulkUpdateRequest(updates=[ItemBulkUpdateEntry(
+            item_id=m.item_id, status=ItemStatus.SCANNED, receipt_id=m.receipt_id,
+            receipt_tracking_number=m.tracking_number, reward=m.reward, receipt_upc=m.receipt_upc,
+        ) for m in matches]), db=self.db, _=None)
+        self.assertEqual(receiving.list_receiving_review_pending_payloads(self.db), [])
+
     def test_equal_price_products_without_names_are_ambiguous(self):
         self.item.description = None
         self.db.commit()

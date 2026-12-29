@@ -3149,6 +3149,28 @@ def _check_receiving_parsefile(
     )
 
 
+def _buyinggroup_item_allocations(item_id, allocations, lots_by_id, reward_allocations):
+    """Combine identical receipt lines only after assigning units and cents to this item."""
+    first_lot = {}
+    quantities = Counter()
+    metadata = {}
+    for lid, qty in allocations:
+        lot = lots_by_id[lid]
+        product = lot["receipt_upc"] or lot["received_item"]
+        key = (lot["receipt_ids"][0], lot["tn_key"], product, lot["unit_price"])
+        first = first_lot.setdefault(key, lid)
+        quantities[first] += qty
+        if first not in metadata:
+            metadata[first] = _lot_as_match_meta(lot)
+        # An item stores one reward. Comparing individual rounded shares to that
+        # field would repeatedly offer the other share after each Apply.
+        share = reward_allocations.get((item_id, lid))
+        if share is not None:
+            meta = metadata[first]
+            meta["allocated_reward"] = meta.get("allocated_reward", Decimal(0)) + share
+    return list(quantities.items()), metadata
+
+
 def _check_receiving_buyinggroup(
     db: Session,
     *,
@@ -3328,7 +3350,6 @@ def _check_receiving_buyinggroup(
                 for lot in lots_by_tn.get(primary, []):
                     if lot not in lots_by_tn.setdefault(key, []):
                         lots_by_tn[key].append(lot)
-    meta_by_lot = {lid: _lot_as_match_meta(lot) for lid, lot in lots_by_id.items()}
     supply = {lid: lot["qty"] for lid, lot in lots_by_id.items()}
 
     # Include unconfirmed rows and unavailable details when checking for a lone line.
@@ -3460,10 +3481,9 @@ def _check_receiving_buyinggroup(
                 void_skipped += 1
             else:
                 not_found += 1
-        item_meta = {lid: dict(meta_by_lot[lid]) for lid, _qty in item_allocations}
-        for lid, qty in item_allocations:
-            if (item.id, lid) in reward_allocations:
-                item_meta[lid]["allocated_reward"] = reward_allocations[item.id, lid]
+        item_allocations, item_meta = _buyinggroup_item_allocations(
+            item.id, item_allocations, lots_by_id, reward_allocations,
+        )
         if received and len(item_allocations) == 1:
             lid, qty = item_allocations[0]
             item_meta[lid]["tracking_reward_adjusted_price"] = _tracking_reward_adjusted_price(item, item_meta[lid], qty)

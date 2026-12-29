@@ -9,7 +9,7 @@ from app.models import Item, Order, PaymentLineItem, Shipment, ShipmentItem, Sto
 
 
 # Bump when changing matching rules so prior suggestions get rebuilt on first read.
-MATCH_VERSION = 1
+MATCH_VERSION = 2
 
 
 @dataclass
