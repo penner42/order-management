@@ -1137,7 +1137,6 @@ def _receipt_list_fields(*, page: int, page_size: int = _DEFAULT_PAGE_SIZE) -> l
         ("tracking_id", _UNDEFINED),
         ("receipt_ids", _UNDEFINED),
         ("status", "[]"),
-        ("paid", _UNDEFINED),
         ("is_label_mismatch", _UNDEFINED),
         ("no_user", _UNDEFINED),
         ("no_item", _UNDEFINED),
@@ -1232,6 +1231,7 @@ def list_tracking_rewards(
                                password=password, timeout_seconds=timeout_seconds)
     rewards: dict[str, Decimal] = {}
     page = 1
+    orders_seen = 0
     while page <= _MAX_LIST_PAGES:
         def _call(toks: _AuthTokens) -> Any:
             url = f"{base}{GET_ORDERS_PATH}"
@@ -1250,6 +1250,7 @@ def list_tracking_rewards(
             timeout_seconds=timeout_seconds, call=_call,
         )
         rows = _orders_from_payload(raw)
+        orders_seen += len(rows)
         for row in rows:
             reward = _parse_money_field(row.get("reward"))
             if reward is None or not reward.is_finite():
@@ -1262,7 +1263,7 @@ def list_tracking_rewards(
         pages = _parse_int_field(payload.get("pages")) if isinstance(payload, dict) else None
         count = _parse_int_field(payload.get("count")) if isinstance(payload, dict) else None
         if not rows or (pages is not None and page >= pages) or (
-            count is not None and page * page_size >= count
+            count is not None and orders_seen >= count
         ) or (pages is None and count is None and len(rows) < page_size):
             return rewards
         page += 1

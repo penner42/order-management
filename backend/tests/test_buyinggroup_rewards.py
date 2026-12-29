@@ -333,6 +333,13 @@ class TrackingRewardApiTests(unittest.TestCase):
         rows = [{"tracking_id": str(i), "reward": value} for i, value in enumerate([None, "", "bad", "NaN", "Infinity"])]
         self.assertEqual(self.fetch([{"payload": {"pages": 1, "orders": rows}}]), {})
 
+    def test_tracking_rewards_follow_smaller_pages_than_requested(self):
+        rewards = self.fetch([
+            {"payload": {"pages": 2, "count": 2, "orders": [{"tracking_id": "A", "reward": 1}]}},
+            {"payload": {"pages": 2, "count": 2, "orders": [{"tracking_id": "B", "reward": 2}]}},
+        ], page_size=500)
+        self.assertEqual(rewards, {"a": Decimal("1"), "b": Decimal("2")})
+
     def test_expired_session_refreshes_and_retries_same_page(self):
         with (patch.object(api, "_ensure_tokens", return_value=api._AuthTokens("old")),
               patch.object(api, "_reauth_tokens", return_value=api._AuthTokens("new")) as refresh,

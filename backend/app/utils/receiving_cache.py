@@ -1,6 +1,6 @@
 """Record provider inputs once; replay them without network access for local matching."""
 from collections import Counter
-from dataclasses import fields, is_dataclass
+from dataclasses import fields, is_dataclass, replace
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -76,6 +76,13 @@ class ReceiptSource:
         return result
 
 
+def _buyinggroup_receipt_summary(row):
+    # The portal replaced payment fields with commitment links. Neither describes
+    # the received products. The parsed row already normalizes missing void to False.
+    return replace(row, raw={k: v for k, v in row.raw.items()
+                             if k not in {"paid", "total_paid", "commitments", "void"}})
+
+
 def _reusable_buyinggroup_details(receipts, previous_snapshot):
     if previous_snapshot is None:
         return {}
@@ -94,7 +101,8 @@ def _reusable_buyinggroup_details(receipts, previous_snapshot):
         revision = row.raw.get("modified_dt")
         if (not key or not (row.receipt_id or "").strip() or row.void or not row.quantity or row.quantity <= 0
                 or not isinstance(revision, str) or revision.strip().casefold() in ("", "---", "null", "none")
-                or key_counts[key] != 1 or prior_key_counts[key] != 1 or prior_by_key[key] != row):
+                or key_counts[key] != 1 or prior_key_counts[key] != 1
+                or _buyinggroup_receipt_summary(prior_by_key[key]) != _buyinggroup_receipt_summary(row)):
             continue
 
         request_key = "detail:" + key
@@ -157,18 +165,20 @@ def fetch_receipt_source(group, *, usabg_details=None, browser_token=None, buyin
         credentials = {"base_url": base_url, "username": username, "password": password}
         if browser_token is not None:
             credentials["browser_token"] = browser_token
-        receipts = source.request("rows", buyinggroup.list_receipts, **credentials)
+        # The official portal supports 500 rows on all three history lists.
+        list_options = dict(credentials, page_size=500) if browser_token else credentials
+        receipts = source.request("rows", buyinggroup.list_receipts, **list_options)
         reusable = _reusable_buyinggroup_details(receipts, buyinggroup_previous)
         source.payload["requests"].update(reusable)
         try:
-            source.request("returns", buyinggroup.list_returns, **credentials)
+            source.request("returns", buyinggroup.list_returns, **list_options)
         except (buyinggroup.RateLimited, buyinggroup.BrowserSessionExpired, buyinggroup.ReceivingCheckStopped):
             raise
         except Exception:
             pass  # Receipt review remains available if only the Returns list fails.
         if receipts:
             try:
-                source.request("rewards", buyinggroup.list_tracking_rewards, **credentials)
+                source.request("rewards", buyinggroup.list_tracking_rewards, **list_options)
             except (buyinggroup.RateLimited, buyinggroup.BrowserSessionExpired, buyinggroup.ReceivingCheckStopped):
                 raise
             except Exception:

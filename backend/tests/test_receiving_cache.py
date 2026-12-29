@@ -515,6 +515,52 @@ class ReceivingCacheTests(unittest.TestCase):
             self.assertEqual(list_receipts.call_count, 3)
             self.assertEqual(list_returns.call_count, 3)
 
+    def test_buyinggroup_receipt_list_redesign_keeps_verified_details(self):
+        self.group.api_framework = "buyinggroup"
+        self.group.base_url = buyinggroup.DEFAULT_BASE_URL
+        self.db.commit()
+        access = BrowserAccess("synthetic", provider_identity(self.group))
+        summary = {
+            "key": "internal", "receipt_id": "R1", "modified_dt": "2026-11-01T12:00:00Z",
+            "tracking": {"tracking_id": "OLD"}, "quantity": 1, "total": "20.00",
+            "status": "Verified", "verified": True,
+        }
+        legacy = dict(summary, void=False, paid=True, total_paid="20.00")
+        current = dict(summary, commitments=[{"key": "commitment", "status": "Complete"}])
+        detail = {"receipt_id": "R1", "received_items": [
+            {"item_id": "Headphones", "qty": 1, "verified": True, "price": "20.00", "total": "20.00"},
+        ]}
+        with (
+            patch.object(buyinggroup, "list_receipts") as receipts,
+            patch.object(buyinggroup, "list_returns", return_value=[]) as returns,
+            patch.object(buyinggroup, "list_tracking_rewards", return_value={}) as rewards,
+            patch.object(buyinggroup, "get_receipt_details", return_value=detail) as details,
+        ):
+            def check(raw):
+                receipts.return_value = [buyinggroup._parse_receipt_row(raw)]
+                result = receiving.check_receiving_for_group(
+                    self.db, buying_group_id=self.group.id, browser_access=access)
+                self.assertIsNone(result.error)
+                self.db.commit()
+                return result
+
+            check(legacy)
+            result = check(current)
+            details.assert_called_once()
+            self.assertEqual([m.receipt_id for m in result.matches], ["R1"])
+            saved = ReceiptSource(self.db.get(ReceivingReceiptCache, self.group.id).payload)
+            self.assertEqual(saved.request("rows", None)[0].raw, current)
+            for request in (receipts, returns, rewards):
+                self.assertEqual(request.call_count, 2)
+                self.assertEqual(request.call_args.kwargs["page_size"], 500)
+
+            check(dict(current, total="21.00"))
+            self.assertEqual(details.call_count, 2)
+            check(dict(current, total="21.00", verified=False))
+            self.assertEqual(details.call_count, 3)
+            self.assertFalse(check(dict(current, void=True)).matches)
+            self.assertEqual(details.call_count, 3)
+
     def test_buyinggroup_scheduled_receiving_queues_the_browser_job(self):
         self.group.api_framework = "buyinggroup"
         self.group.base_url = buyinggroup.DEFAULT_BASE_URL
