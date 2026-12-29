@@ -20,7 +20,7 @@ NOTES_PATH = "/notes"
 LOGIN_PATH = "/login"
 POS_PATH = "/pos"
 
-_DEFAULT_POS_PAGE_SIZE = 50
+_DEFAULT_POS_PAGE_SIZE = 200
 _MAX_POS_PAGES = 100
 
 _T = TypeVar("_T")
@@ -887,7 +887,8 @@ def list_purchase_orders(
         start += len(rows_raw)
         if total_items is not None and start >= total_items:
             break
-        if len(rows_raw) < limit:
+        # A server-side cap can make every page shorter than the requested limit.
+        if total_items is None and len(rows_raw) < limit:
             break
 
     return all_rows, request_urls

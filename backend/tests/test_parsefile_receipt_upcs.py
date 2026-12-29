@@ -155,6 +155,23 @@ class ParsefileAnalyticsUpcTests(unittest.TestCase):
         load.assert_not_called()
         self.assertEqual(receipt_upc(result.rows[0]), UPC)
 
+    def test_unnamed_item_skips_analytics_that_cannot_identify_it(self):
+        receipt_export = export()
+        receipt_export.rows[0].item = None
+        with (patch.object(api, 'search_received_items', return_value=receipt_export),
+              patch.object(api, 'load_receiving_analytics_upcs') as load):
+            result = api.list_all_received_items(base_url='https://group.test', bearer_token='test-token',
+                user_id=1, email='user@example.test', portal_password='test-password')
+        load.assert_not_called()
+        self.assertEqual(result.rows[0].receipt_id, 'R1')
+
+    def test_conflicting_links_on_separate_pages_are_not_used(self):
+        mapping, _ = self.load([
+            ('session', page([analytics_row()], 2)),
+            ('session', page([analytics_row('2', upc='999999999999')], 2)),
+        ])
+        self.assertEqual(mapping, {})
+
     def test_old_cache_without_warning_field_remains_compatible(self):
         saved = encode(export())
         saved['fields'].pop('upc_warning')

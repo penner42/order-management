@@ -39,7 +39,7 @@ _BROWSER_USER_AGENT = (
 DUPLICATE_TN_CODE = "4004000035"
 CREATE_SUCCESS_CODE = "2004000007"
 
-_DEFAULT_TX_PAGE_SIZE = 500
+_DEFAULT_TX_PAGE_SIZE = 1000
 _MAX_TX_PAGES = 500
 
 _T = TypeVar("_T")
@@ -922,7 +922,7 @@ def list_runner_transactions(
         timeout_seconds=timeout_seconds,
     )
     resolved_owner = (owner_id or "").strip() or _cached_owner_id(key)
-    size = max(1, min(int(page_size or _DEFAULT_TX_PAGE_SIZE), 200))
+    size = max(1, min(int(page_size or _DEFAULT_TX_PAGE_SIZE), _DEFAULT_TX_PAGE_SIZE))
 
     all_rows: list[DealandrunnerReceivedRow] = []
     request_urls: list[str] = []

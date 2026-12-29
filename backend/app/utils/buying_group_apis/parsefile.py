@@ -572,7 +572,8 @@ def list_all_received_items(
         timeout_seconds=timeout_seconds,
         include_empty_trackings_receipts=True,
     )
-    missing_upcs = [row for row in result.rows if not receipt_upc(row)]
+    # Analytics cannot identify a product without an item name.
+    missing_upcs = [row for row in result.rows if row.item and not receipt_upc(row)]
     if missing_upcs and portal_password:
         try:
             upcs = load_receiving_analytics_upcs(
@@ -605,7 +606,8 @@ def load_receiving_analytics_upcs(
     session_id = _ensure_portal_session(
         base_url=base_url, email=email, password=password, timeout_seconds=timeout_seconds,
     )
-    rows, seen = [], set()
+    seen = set()
+    grouped_upcs: dict[tuple[str, str], set[str | None]] = {}
     expected_count = None
     table_name = "it@receive-analysis"
     for page in range(1, 1001):
@@ -641,20 +643,17 @@ def load_receiving_analytics_upcs(
             if not key[0] or key in seen:
                 raise RuntimeError("Parsefile receiving analytics repeated or omitted a product identity")
             seen.add(key)
-        rows.extend(batch)
-        if len(rows) == count:
+            product = key[1:]
+            if product[0]:
+                grouped_upcs.setdefault(product, set()).add(receipt_upc(row))
+        if len(seen) == count:
             break
-        if not batch or len(rows) > count:
+        if not batch or len(seen) > count:
             raise RuntimeError("Parsefile receiving analytics ended before its record count")
     else:
         raise RuntimeError("Parsefile receiving analytics exceeds the retrieval limit")
     with _session_lock:
         _session_cache[_portal_cache_key(base_url, email, password)] = session_id
-    grouped_upcs: dict[tuple[str, str], set[str | None]] = {}
-    for row in rows:
-        key = _analytics_product_key(None, row.get("f_item"), row.get("f_warehouse"))[1:]
-        if key[0]:
-            grouped_upcs.setdefault(key, set()).add(receipt_upc(row))
     return {key: next(iter(upcs)) for key, upcs in grouped_upcs.items()
             if len(upcs) == 1 and None not in upcs}
 

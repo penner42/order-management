@@ -67,11 +67,9 @@ class ReceivingDateCutoffTests(unittest.TestCase):
             entry_type_id=1,
         )
         group = SimpleNamespace(id=1, api_username="test", api_password="test", base_url=None)
-        fetched = SimpleNamespace(rows=[old], total_records=1, request_urls=[])
+        fetched = SimpleNamespace(rows=[old], total_records=1, request_urls=[], page_count=1)
         with (
             patch.object(receiving, "dealandrunner_group_ready", return_value=(True, None)),
-            patch.object(receiving, "_collect_pending", return_value=([], [], [])),
-            patch.object(receiving, "_collect_scanned_or_later", return_value=[]),
             patch.object(receiving.dealandrunner_api, "list_runner_transactions", return_value=fetched),
         ):
             result = receiving._check_receiving_dealandrunner(self.db, group=group, group_name="Test")

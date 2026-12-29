@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from fastapi import HTTPException
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, defer, joinedload, selectinload
+from sqlalchemy.orm import Session, contains_eager, defer, load_only, selectinload
 
 from app.models import (
     BuyingGroup,
@@ -202,7 +202,14 @@ def _parse_created_date(value: str | None) -> datetime | None:
     text = (value or "").strip()
     if not text:
         return None
-    # Parsefile + BuyingGroup formats.
+    # Most providers send ISO timestamps, including offsets and trailing Z.
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        pass
+    else:
+        return to_date_only(dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc))
+    # Also accept US dates and non-zero-padded fields from older exports.
     for fmt in (
         "%Y-%m-%d %H:%M:%S",
         "%Y-%m-%d",
@@ -216,15 +223,7 @@ def _parse_created_date(value: str | None) -> datetime | None:
             return to_date_only(dt.replace(tzinfo=timezone.utc))
         except ValueError:
             continue
-    try:
-        # Handle trailing Z / offset.
-        cleaned = text.replace("Z", "+00:00")
-        dt = datetime.fromisoformat(cleaned)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return to_date_only(dt)
-    except ValueError:
-        return None
+    return None
 
 
 def _iso_date(dt: datetime | None) -> str | None:
@@ -464,7 +463,7 @@ def list_receiving_review_pending_payloads(db: Session) -> list[dict[str, Any]]:
 def _load_usabg_po_detail_cache(db: Session, buying_group_id: int) -> dict[str, dict[str, Any]]:
     """Return po_number -> detail_json for cached USABG POs."""
     rows = (
-        db.query(UsabgPoCache)
+        db.query(UsabgPoCache.po_number, UsabgPoCache.detail_json)
         .filter(UsabgPoCache.buying_group_id == buying_group_id)
         .all()
     )
@@ -748,7 +747,7 @@ def _dnr_lots_from_receipts(
                 "unit_price": _money(row.amount),
                 "received_item": (row.product_name or "").strip() or None,
                 "sku": None,
-                "receipt_upc": receipt_upc(row),
+                "receipt_upc": upc,
                 "receipt_ids": [],
                 "rows": [],
                 "statuses": [],
@@ -798,7 +797,7 @@ def _usabg_lots_from_receipts(
                 "unit_price": _money(row.unit_price),
                 "received_item": (row.received_item or "").strip() or None,
                 "sku": (row.sku or "").strip() or None,
-                "receipt_upc": receipt_upc(row),
+                "receipt_upc": key[-1],
                 "receipt_ids": [],
                 "statuses": [],
                 "scanned_at": None,
@@ -1229,7 +1228,6 @@ def _unapplied_receipt_rows(
         keys = {saved_tracking}
         if ids:
             keys.update(tn.casefold() for tn in trackings)
-        upc = _item_matching_upc(item)
         candidates = [
             (index, saved_tracking in row_trackings)
             for rid in (ids or {None})
@@ -1237,12 +1235,14 @@ def _unapplied_receipt_rows(
             if available[index] > 0
             and (keys & row_trackings or (unique_receipt_ids and rid and len(by_id[rid]) == 1))
         ]
-        candidates.sort(key=lambda candidate: (
-            bool(upc and upc == receipt_upc(rows[candidate[0]])),
-            candidate[1],
-            _name_similarity(item.description, description(rows[candidate[0]])),
-            -candidate[0],
-        ), reverse=True)
+        if len(candidates) > 1:
+            upc = _item_matching_upc(item)
+            candidates.sort(key=lambda candidate: (
+                bool(upc and upc == receipt_upc(rows[candidate[0]])),
+                candidate[1],
+                _name_similarity(item.description, description(rows[candidate[0]])),
+                -candidate[0],
+            ), reverse=True)
         remaining = item.quantity or 1
         for index, _is_saved_tracking in candidates:
             used = min(available[index], remaining)
@@ -1836,36 +1836,46 @@ def _tracking_numbers_for_item(item: Item) -> list[str]:
     return out
 
 
-def _collect_items_with_trackings(
-    db: Session,
-    *,
-    buying_group_id: int,
-    statuses: tuple[ItemStatus, ...],
-) -> tuple[list[Item], list[tuple[Item, Order, list[str]]], list[str]]:
-    """Return (items, pending triples, unique trackings) for the given statuses.
-
-    Each pending item is matched only against trackings linked to that item.
-    Sibling / other order packages are never inherited — a warehouse receipt on
-    TN1 must not match an item whose shipments are only TN2 (all frameworks).
-    """
-    items = (
-        db.query(Item).populate_existing()
+def _receiving_items_query(db: Session, buying_group_id: int):
+    return (
+        db.query(Item)
         .join(Order, Order.id == Item.order_id)
-        .filter(Item.status.in_(statuses))
-        .filter(Order.buying_group_id == buying_group_id)
-        .filter(Order.status != "personal")
+        .filter(Order.buying_group_id == buying_group_id, Order.status != "personal")
+    )
+
+
+_TrackedItem = tuple[Item, Order, list[str]]
+
+
+def _collect_receiving_items(
+    db: Session, *, buying_group_id: int
+) -> tuple[list[Item], list[_TrackedItem], list[_TrackedItem], list[str]]:
+    """Load pending and scanned items together, retaining each item's own shipments."""
+    items = (
+        _receiving_items_query(db, buying_group_id).populate_existing()
+        .filter(Item.status.in_(_UNSCANNED_STATUSES + _SCANNED_OR_LATER_STATUSES))
         .options(
-            joinedload(Item.order).joinedload(Order.store),
-            selectinload(Item.shipment_items).joinedload(ShipmentItem.shipment),
+            load_only(Item.id, Item.order_id, Item.status, Item.description, Item.quantity, Item.upc,
+                      Item.price_sold, Item.reward, Item.receipt_id, Item.receipt_tracking_number,
+                      Item.receipt_upc, Item.receiving_return_id, Item.scanned_at, Item.submitted_at),
+            contains_eager(Item.order).load_only(
+                Order.id, Order.store_id, Order.buying_group_id, Order.store_order_number
+            ).joinedload(Order.store),
+            selectinload(Item.shipment_items).joinedload(ShipmentItem.shipment).load_only(
+                Shipment.tracking_number, Shipment.notes
+            ),
         )
         .order_by(Item.id)
         .all()
     )
 
-    pending: list[tuple[Item, Order, list[str]]] = []
-    all_trackings: list[str] = []
-    seen_tn: set[str] = set()
+    unscanned_items: list[Item] = []
+    pending: list[_TrackedItem] = []
+    scanned: list[_TrackedItem] = []
     for item in items:
+        unscanned = item.status in _UNSCANNED_STATUSES
+        if unscanned:
+            unscanned_items.append(item)
         order = item.order
         if not order:
             continue
@@ -1880,46 +1890,16 @@ def _collect_items_with_trackings(
             order_number = (order.store_order_number or "").strip()
             if order_number and order_number.casefold() not in {tn.casefold() for tn in trackings}:
                 trackings.append(order_number)
-        pending.append((item, order, trackings))
-        for tn in trackings:
-            key = tn.casefold()
-            if key in seen_tn:
-                continue
-            seen_tn.add(key)
-            all_trackings.append(tn)
-    return items, pending, all_trackings
+        target = pending if unscanned else scanned
+        target.append((item, order, trackings))
 
-
-def _collect_pending(
-    db: Session, *, buying_group_id: int
-) -> tuple[list[Item], list[tuple[Item, Order, list[str]]], list[str]]:
-    """Return (unscanned_items, pending triples, unique trackings)."""
-    return _collect_items_with_trackings(
-        db, buying_group_id=buying_group_id, statuses=_UNSCANNED_STATUSES
-    )
-
-
-def _collect_scanned_or_later(
-    db: Session, *, buying_group_id: int
-) -> list[tuple[Item, Order, list[str]]]:
-    """Already-scanned+ items with trackings (for receipt-ID updates only)."""
-    _items, pending, _trackings = _collect_items_with_trackings(
-        db, buying_group_id=buying_group_id, statuses=_SCANNED_OR_LATER_STATUSES
-    )
-    return pending
-
-
-def _merge_tracking_lists(*lists: list[str]) -> list[str]:
-    out: list[str] = []
-    seen: set[str] = set()
-    for trackings in lists:
-        for tn in trackings:
-            key = tn.casefold()
-            if key in seen:
-                continue
-            seen.add(key)
-            out.append(tn)
-    return out
+    # Keep pending tracking numbers first, including their original spelling.
+    unique = {}
+    for batch in (pending, scanned):
+        for _, _, trackings in batch:
+            for tn in trackings:
+                unique.setdefault(tn.casefold(), tn)
+    return unscanned_items, pending, scanned, list(unique.values())
 
 
 def _known_shipment_trackings(db: Session) -> set[str]:
@@ -2040,8 +2020,9 @@ def check_receiving_for_group(
         except buyinggroup_api.BrowserSessionExpired as exc:
             return CheckReceivingResult(buying_group_id, group_name, error=str(exc), browser_sign_in_required=True)
         except Exception as exc:
-            items, _, _ = _collect_pending(db, buying_group_id=buying_group_id)
-            return CheckReceivingResult(buying_group_id, group_name, submitted_count=len(items),
+            count = (_receiving_items_query(db, buying_group_id)
+                     .filter(Item.status.in_(_UNSCANNED_STATUSES)).count())
+            return CheckReceivingResult(buying_group_id, group_name, submitted_count=count,
                                         error=str(exc).strip() or exc.__class__.__name__)
         # Provider calls are finished. Hold the lock only for local matching/publication.
         group = (db.query(BuyingGroup).populate_existing().filter_by(id=buying_group_id)
@@ -2116,10 +2097,8 @@ def _check_receiving_usabg(
             error=reason or "Buying group USABG API is not configured",
         )
 
-    unscanned_items, pending, all_trackings = _collect_pending(db, buying_group_id=buying_group_id)
-    scanned_pending = _collect_scanned_or_later(db, buying_group_id=buying_group_id)
-    all_trackings = _merge_tracking_lists(
-        all_trackings, [tn for _i, _o, tns in scanned_pending for tn in tns]
+    unscanned_items, pending, scanned_pending, all_trackings = _collect_receiving_items(
+        db, buying_group_id=buying_group_id
     )
     username = str(group.api_username or "").strip()
     password = str(group.api_password or "")
@@ -2496,10 +2475,8 @@ def _check_receiving_dealandrunner(
             error=reason or "Buying group Deal & Runner API is not configured",
         )
 
-    unscanned_items, pending, all_trackings = _collect_pending(db, buying_group_id=buying_group_id)
-    scanned_pending = _collect_scanned_or_later(db, buying_group_id=buying_group_id)
-    all_trackings = _merge_tracking_lists(
-        all_trackings, [tn for _i, _o, tns in scanned_pending for tn in tns]
+    unscanned_items, pending, scanned_pending, all_trackings = _collect_receiving_items(
+        db, buying_group_id=buying_group_id
     )
     username = str(group.api_username or "").strip()
     password = str(group.api_password or "")
@@ -2766,7 +2743,7 @@ def _check_receiving_dealandrunner(
     checked_summary = (
         f"Checked {len(pending)} unscanned item(s) / {len(all_trackings)} tracking number(s) "
         f"against Deal & Runner ({len(receipts)} transaction line(s) / "
-        f"{fetched.total_records or len(receipts)} total; {len(fetched.request_urls)} page(s))."
+        f"{fetched.total_records or len(receipts)} total; {fetched.page_count} page(s))."
     )
 
     matched_ids = {m.item_id for m in matches}
@@ -2893,10 +2870,8 @@ def _check_receiving_parsefile(
             error=reason or f"{group_name} API is not configured",
         )
 
-    unscanned_items, pending, all_trackings = _collect_pending(db, buying_group_id=buying_group_id)
-    scanned_pending = _collect_scanned_or_later(db, buying_group_id=buying_group_id)
-    all_trackings = _merge_tracking_lists(
-        all_trackings, [tn for _i, _o, tns in scanned_pending for tn in tns]
+    unscanned_items, pending, scanned_pending, all_trackings = _collect_receiving_items(
+        db, buying_group_id=buying_group_id
     )
 
     base_url = str(group.base_url)
@@ -3192,10 +3167,8 @@ def _check_receiving_buyinggroup(
             error=reason or "Buying group BuyingGroup.com API is not configured",
         )
 
-    unscanned_items, pending, all_trackings = _collect_pending(db, buying_group_id=buying_group_id)
-    scanned_pending = _collect_scanned_or_later(db, buying_group_id=buying_group_id)
-    all_trackings = _merge_tracking_lists(
-        all_trackings, [tn for _i, _o, tns in scanned_pending for tn in tns]
+    unscanned_items, pending, scanned_pending, all_trackings = _collect_receiving_items(
+        db, buying_group_id=buying_group_id
     )
     username = str(group.api_username or "").strip()
     password = str(group.api_password or "")
@@ -3627,10 +3600,8 @@ def _check_receiving_bfmr(
             error=reason or "Buying group BFMR API is not configured",
         )
 
-    unscanned_items, pending, all_trackings = _collect_pending(db, buying_group_id=buying_group_id)
-    scanned_pending = _collect_scanned_or_later(db, buying_group_id=buying_group_id)
-    all_trackings = _merge_tracking_lists(
-        all_trackings, [tn for _i, _o, tns in scanned_pending for tn in tns]
+    unscanned_items, pending, scanned_pending, all_trackings = _collect_receiving_items(
+        db, buying_group_id=buying_group_id
     )
     api_key = str(group.api_username or "").strip()
     api_secret = str(group.api_password or "")

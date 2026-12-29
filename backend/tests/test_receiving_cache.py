@@ -165,15 +165,20 @@ class ReceivingCacheTests(unittest.TestCase):
             self.assertEqual(len(self.rematch()), 2)
             self.assertEqual(replay.call_count, 5)
 
-    def test_untracked_lines_do_not_query_shipments_individually(self):
+    def test_pending_and_scanned_items_share_one_shipment_query(self):
         self.db.add_all([Item(order=self.order, status=ItemStatus.SUBMITTED) for _ in range(30)])
+        self.db.add(Item(order=self.order, status=ItemStatus.SCANNED, shipment_items=[
+            ShipmentItem(shipment=Shipment(tracking_number="SCANNED", notes="Warehouse tracking: old"))
+        ]))
         self.db.commit()
         gid = self.group.id
         queries = []
         event.listen(self.engine, "before_cursor_execute", lambda conn, cur, sql, *args: queries.append(sql))
-        items, pending, _ = receiving._collect_pending(self.db, buying_group_id=gid)
+        items, pending, scanned, trackings = receiving._collect_receiving_items(self.db, buying_group_id=gid)
         self.assertEqual(len(items), 31)
         self.assertEqual(len(pending), 1)
+        self.assertEqual(len(scanned), 1)
+        self.assertEqual(trackings, ["OLD", "SCANNED"])
         self.assertEqual(len(queries), 2)
 
     def test_review_defers_diagnostics_and_rejects_stale_or_changed_accounts(self):

@@ -167,8 +167,6 @@ class UnknownReceivingReviewTests(unittest.TestCase):
         group = SimpleNamespace(id=self.group.id, api_username="test", api_password="test", base_url=None)
         with (
             patch.object(receiving, "dealandrunner_group_ready", return_value=(True, None)),
-            patch.object(receiving, "_collect_pending", return_value=([], [], [])),
-            patch.object(receiving, "_collect_scanned_or_later", return_value=[]),
             patch.object(receiving.dealandrunner_api, "list_runner_transactions", return_value=DealandrunnerRunnerTransactionsResult(
                 rows=[row], total_records=1, request_urls=[],
             )),

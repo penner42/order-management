@@ -492,7 +492,7 @@ def list_received_tracker_rows(
     api_secret: str,
     start_date: str | None = None,
     end_date: str | None = None,
-    page_size: int = _DEFAULT_PAGE_SIZE,
+    page_size: int = 1000,
     timeout_seconds: float = 30.0,
 ) -> BfmrTrackerListResult:
     """Fetch my-tracker (all statuses in date window); keep warehouse-received rows."""
