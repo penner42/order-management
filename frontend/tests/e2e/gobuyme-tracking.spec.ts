@@ -47,3 +47,25 @@ test('GoBuyMe tracking requires an explicit choice when the reservation is ambig
   await expect(dialog).toBeHidden()
   expect(requests).toEqual([{}, { gobuyme_selection: { commitment_id: 'second', tracking, units: 2 } }])
 })
+
+test('GoBuyMe receiving works without a tracking key and has its own schedule', async ({ app, data }) => {
+  const name = data.name('gobuyme-receiving')
+  const group = await data.create('/buying-groups', {
+    name, api_framework: 'gobuyme', api_username: 'buyer@example.com', api_password: 'fixture-password',
+  })
+  await app.route(`**/api/buying-groups/${group.id}/check-receiving`, route =>
+    route.fulfill({ json: { buying_group_id: group.id, message: 'GoBuyMe check complete', matched_count: 0 } }))
+  await app.goto('/settings/buying-groups')
+  const row = app.getByRole('listitem').filter({ hasText: name })
+  await expect(row.getByRole('button', { name: 'Submit trackings now' })).toBeDisabled()
+  await row.getByRole('button', { name: 'Check receiving' }).click()
+  await expect(app.getByText('GoBuyMe check complete')).toBeVisible()
+  await row.getByRole('button', { name: 'Edit', exact: true }).click()
+  await expect(app.getByLabel('Automatically sync payments')).toHaveCount(0)
+  await app.getByLabel('Auto-check receiving').check()
+  await app.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(row.getByText(/Receiving: on/)).toBeVisible()
+  const saved = await data.get<{ received_check_enabled: boolean; payment_sync_enabled: boolean }>(`/buying-groups/${group.id}`)
+  expect(saved.received_check_enabled).toBe(true)
+  expect(saved.payment_sync_enabled).toBe(false)
+})

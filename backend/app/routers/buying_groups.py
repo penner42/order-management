@@ -66,10 +66,6 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/buying-groups", tags=["buying-groups"])
 _receiving_tasks: dict[int, asyncio.Task] = {}
 _receiving_jobs: dict[int, str] = {}
-GOBUYME_AUTOMATION_DISABLED = {
-    "received_check_enabled": False,
-    "payment_sync_enabled": False,
-}
 
 
 @router.get("", response_model=list[BuyingGroupRead])
@@ -84,7 +80,7 @@ def create_buying_group(data: BuyingGroupCreate, db: Session = Depends(get_db), 
     user_id = (current_user.id if current_user.role != "admin" else None) or get_default_app_user_id(db)
     values = data.model_dump(exclude={"user_id"})
     if data.api_framework == "gobuyme":
-        values.update(GOBUYME_AUTOMATION_DISABLED)
+        values["payment_sync_enabled"] = False
     group = BuyingGroup(**values, user_id=user_id)
     db.add(group)
     db.flush()
@@ -252,7 +248,7 @@ def update_buying_group(group_id: int, data: BuyingGroupUpdate, db: Session = De
     if framework != "bfmr":
         updates["order_number_submit_enabled"] = False
     if framework == "gobuyme":
-        updates.update(GOBUYME_AUTOMATION_DISABLED)
+        updates["payment_sync_enabled"] = False
     changed = any(k in SCHEDULE_FIELDS and getattr(group, k) != v for k, v in updates.items())
     for k, v in updates.items():
         setattr(group, k, v)
@@ -495,7 +491,7 @@ def check_buying_group_receiving(
         raise HTTPException(
             status_code=400,
             detail=reason
-            or "Receiving check is only available for Parsefile, BuyingGroup.com, BFMR, or USABG buying groups",
+            or "Receiving check unavailable for this buying group",
         )
 
     result, actionable = _execute_received_check(db, group, scheduled=scheduled, browser_access=browser_access)
@@ -841,7 +837,7 @@ def _execute_received_check(
         damaged_count = len(saved_payload.get("damaged_items") or [])
         received_count = actionable - damaged_count
         reported_unknowns = (result.session_payload or {}).get("unknown_receipts") or []
-        if reported_unknowns:
+        if reported_unknowns and group.api_framework != "gobuyme":
             applied_pairs = applied_receipt_pairs(db, group_id)
             already_applied = [r for r in reported_unknowns if receipt_is_applied(r, applied_pairs)]
             # Provider summaries describe shipment-tracking detection, before

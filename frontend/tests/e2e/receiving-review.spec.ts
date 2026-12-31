@@ -758,7 +758,7 @@ test('manual receipt review requires a manual split, then supports unlink and ap
   })
 })
 
-for (const provider of ['bfmr', 'usabg', 'dealandrunner', 'parsefile']) {
+for (const provider of ['bfmr', 'usabg', 'dealandrunner', 'parsefile', 'gobuyme']) {
   test(`${provider} UPC-only receipt backfill preserves received item details`, async ({ app, data }) => {
     const store = await data.create('/stores', { name: data.name('upc-store') })
     const groupName = data.name(`${provider}-upc-group`)

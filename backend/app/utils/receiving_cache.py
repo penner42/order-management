@@ -7,10 +7,11 @@ from decimal import Decimal
 import hashlib
 import json
 
-from app.utils.buying_group_apis import bfmr, buyinggroup, dealandrunner, parsefile, usabg
+from app.utils.buying_group_apis import bfmr, buyinggroup, dealandrunner, gobuyme_receiving, parsefile, usabg
 
 
 _TYPES = {cls.__name__: cls for cls in (
+    gobuyme_receiving.GoBuyMeReceipt,
     bfmr.BfmrTrackerRow, bfmr.BfmrTrackerListResult,
     buyinggroup.BuyinggroupReceipt,
     dealandrunner.DealandrunnerReceivedRow, dealandrunner.DealandrunnerRunnerTransactionsResult,
@@ -146,6 +147,8 @@ def fetch_receipt_source(group, *, usabg_details=None, browser_token=None, buyin
                        base_url=base_url, bearer_token=group.bearer_token,
                        user_id=int(group.api_user_id), email=group.api_email,
                        portal_password=group.api_password)
+    elif framework == "gobuyme":
+        source.request("rows", gobuyme_receiving.list_receipts, email=username, password=password)
     elif framework == "bfmr":
         source.request("rows", bfmr.list_received_tracker_rows,
                        base_url=base_url, api_key=username, api_secret=password)

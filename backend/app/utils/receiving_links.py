@@ -29,6 +29,9 @@ def receipt_key(receipt: dict) -> str:
     if receipt.get("receipt_upc"):
         identity.append(receipt["receipt_upc"])
         identity.append(receipt.get("received_price"))
+    if "gobuyme_line" in receipt:
+        # Prices can distinguish separate lines even when neither has a UPC.
+        identity.append(receipt["gobuyme_line"])
     return hashlib.sha256(json.dumps(identity, ensure_ascii=True).encode()).hexdigest()
 
 

@@ -32,6 +32,7 @@ from app.schemas.buying_group import ReceivingDamageMatchRequest
 from app.utils.buying_group_apis import bfmr as bfmr_api
 from app.utils.buying_group_apis import buyinggroup as buyinggroup_api
 from app.utils.buying_group_apis import dealandrunner as dealandrunner_api
+from app.utils.buying_group_apis import gobuyme
 from app.utils.buying_group_apis import parsefile as parsefile_api
 from app.utils.buying_group_apis import usabg as usabg_api
 from app.utils.buying_group_apis.submit_tracking import (
@@ -324,6 +325,11 @@ def save_receiving_review_pending(
     # Unknown receipts are a separate review queue. Keep them when a later check
     # no longer returns them (for example, outside a provider's date window).
     previous = existing.payload if existing and isinstance(existing.payload, dict) else {}
+    framework = (group.api_framework or "").strip().casefold()
+    if framework == "gobuyme":
+        # Full history replaces stale exceptions. A withdrawn or revised credit
+        # must also invalidate any staged link made against its previous value.
+        previous = {"matches": payload.pop("_gobuyme_staged", [])}
     manual, released = refresh_manual_assignments(db, buying_group_id, previous)
     released = [r for r in previous.get("unknown_receipts", []) if r.get("manual_link_invalid")] + released
     manual_sources = [source for match in manual for source in manual_source_receipts(match)]
@@ -338,13 +344,14 @@ def save_receiving_review_pending(
     received_items = {m["item_id"] for m in payload["matches"] if _is_actionable_match_dict(m)}
     payload["matches"] = [m for m in payload["matches"]
                           if _is_actionable_match_dict(m) or m["item_id"] in received_items]
-    applied_pairs = applied_receipt_pairs(db, buying_group_id)
-    framework = (group.api_framework or "").strip().casefold()
+    # GoBuyMe reserves exact PO quantities in the matcher. A saved pair alone
+    # doesn't tell us whether the buyer has applied every unit of that product.
+    applied_pairs = set() if framework == "gobuyme" else applied_receipt_pairs(db, buying_group_id)
     is_buyinggroup = framework == "buyinggroup"
     is_dnr = framework == "dealandrunner"
     count = actionable_count_from_payload(payload)
     known_trackings = review_inputs
-    if is_buyinggroup or is_dnr:
+    if is_buyinggroup or is_dnr or framework == "gobuyme":
         known_trackings = None
     elif known_trackings is None:
         known_trackings = _known_shipment_trackings(db)
@@ -414,6 +421,7 @@ def list_receiving_review_pending_payloads(db: Session) -> list[dict[str, Any]]:
         "parsefile": _check_receiving_parsefile, "buyinggroup": _check_receiving_buyinggroup,
         "bfmr": _check_receiving_bfmr, "usabg": _check_receiving_usabg,
         "dealandrunner": _check_receiving_dealandrunner,
+        "gobuyme": _check_receiving_gobuyme,
     }
     if not groups:
         db.commit()
@@ -439,7 +447,7 @@ def list_receiving_review_pending_payloads(db: Session) -> list[dict[str, Any]]:
                 continue
             framework = (group.api_framework or "").strip().casefold()
             matcher = matchers.get(framework)
-            if framework != "buyinggroup" and known is None:
+            if framework not in {"buyinggroup", "gobuyme"} and known is None:
                 known = _known_shipment_trackings(db)
             inputs = ReviewInputs(signatures[group.id], known or set(), rewards.get(group.id))
             if matcher and not inputs.unchanged(cache, row, applied_returns) and cache.payload.get("version") == 1:
@@ -577,9 +585,13 @@ def receiving_check_group_ready(group: BuyingGroup | None) -> tuple[bool, str | 
         return usabg_group_ready(group)
     if framework == "dealandrunner":
         return dealandrunner_group_ready(group)
+    if framework == "gobuyme":
+        if not (group.api_username or "").strip() or not (group.api_password or "").strip():
+            return False, "GoBuyMe receiving requires an email and password"
+        return True, None
     return False, (
         "Receiving check is only available for Parsefile, BuyingGroup.com, "
-        "BFMR, USABG, or Deal & Runner groups"
+        "BFMR, USABG, GoBuyMe, or Deal & Runner groups"
     )
 
 
@@ -1848,7 +1860,7 @@ _TrackedItem = tuple[Item, Order, list[str]]
 
 
 def _collect_receiving_items(
-    db: Session, *, buying_group_id: int
+    db: Session, *, buying_group_id: int, include_untracked: bool = False
 ) -> tuple[list[Item], list[_TrackedItem], list[_TrackedItem], list[str]]:
     """Load pending and scanned items together, retaining each item's own shipments."""
     items = (
@@ -1857,7 +1869,8 @@ def _collect_receiving_items(
         .options(
             load_only(Item.id, Item.order_id, Item.status, Item.description, Item.quantity, Item.upc,
                       Item.price_sold, Item.reward, Item.receipt_id, Item.receipt_tracking_number,
-                      Item.receipt_upc, Item.receiving_return_id, Item.scanned_at, Item.submitted_at),
+                      Item.receipt_upc, Item.receiving_return_id, Item.scanned_at, Item.submitted_at,
+                      Item.submission_id, Item.submission_api_id),
             contains_eager(Item.order).load_only(
                 Order.id, Order.store_id, Order.buying_group_id, Order.store_order_number
             ).joinedload(Order.store),
@@ -1880,7 +1893,7 @@ def _collect_receiving_items(
         if not order:
             continue
         trackings = _tracking_numbers_for_item(item)
-        if not trackings:
+        if not trackings and not include_untracked:
             continue
         if (
             order.store and (order.store.name or "").strip().casefold() == "walmart"
@@ -1992,6 +2005,7 @@ def check_receiving_for_group(
         "parsefile": _check_receiving_parsefile, "buyinggroup": _check_receiving_buyinggroup,
         "bfmr": _check_receiving_bfmr, "usabg": _check_receiving_usabg,
         "dealandrunner": _check_receiving_dealandrunner,
+        "gobuyme": _check_receiving_gobuyme,
     }
     if framework in matchers:
         identity = provider_identity(group)
@@ -2042,7 +2056,7 @@ def check_receiving_for_group(
         # Capture local inputs before matching. A concurrent edit must invalidate
         # the saved result on the next read, even if it arrives before publication.
         review = ReviewInputs(review_signatures(db, [group])[group.id],
-                              set() if framework == "buyinggroup" else _known_shipment_trackings(db))
+                              set() if framework in {"buyinggroup", "gobuyme"} else _known_shipment_trackings(db))
         result = matchers[framework](db, group=group, group_name=group.name, source=ReceiptSource(inputs),
                                      review_inputs=review)
         if not result.error and result.session_payload is not None:
@@ -2074,8 +2088,158 @@ def check_receiving_for_group(
         buying_group_name=group_name,
         error=(
             "Receiving check is only available for Parsefile, BuyingGroup.com, "
-            "BFMR, USABG, or Deal & Runner groups"
+            "BFMR, USABG, GoBuyMe, or Deal & Runner groups"
         ),
+    )
+
+
+def _gobuyme_product_rank(item, row):
+    local = gobuyme._barcode(_item_matching_upc(item))
+    if local and row.upc:
+        return _UPC_MATCH if local == gobuyme._barcode(row.upc) else 0
+    return _product_title_identity(item.description, row.description) or 0
+
+
+def _gobuyme_unknown(row):
+    return {
+        "gobuyme_line": [row.box_id, row.po_id, str(row.unit_price), row.quantity],
+        "receipt_id": row.receipt_id, "tracking_number": next(iter(row.tracking_numbers), ""),
+        "tracking_numbers": row.tracking_numbers, "receipt_upc": row.upc, "description": row.description,
+        "quantity": row.quantity, "received_price": str(row.unit_price) if row.unit_price is not None else None,
+        "received_ext_total": str(row.unit_price * row.quantity) if row.quantity else None,
+        "received_status": "Needs review" if row.issue else "Credited",
+        "linkable": not row.issue, "note": row.issue, "created_dt": row.created_at,
+        "scanned_at": _iso_date(_parse_created_date(row.scanned_at or row.credited_at or row.created_at)),
+        "source_data": _receipt_details(row),
+    }
+
+
+def _gobuyme_matches(row, claims, qty):
+    meta = {"receipt_ids": [row.receipt_id], "statuses": ["Credited"], "unit_prices": [row.unit_price],
+            "received_item": row.description, "receipt_upc": row.upc,
+            "scanned_at": _parse_created_date(row.scanned_at or row.credited_at or row.created_at)}
+    for item, order, tracking in claims:
+        tracking_number = (item.receipt_id and item.receipt_tracking_number) or row.tracking_numbers[0]
+        yield from _matches_for_tn_allocations(
+            item=item, order=order, trackings=tracking,
+            tn_allocations=[(tracking_number, min(item.quantity, qty))], meta_by_tn={tracking_number: meta},
+            update_receipt_only=item.status in _SCANNED_OR_LATER_STATUSES)
+
+
+def _check_receiving_gobuyme(db, *, group, group_name, source, review_inputs=None):
+    rows = _receipts_since_first_order(db, source.request("rows", None), date_field="scanned_at")
+    unscanned, pending, scanned, trackings = _collect_receiving_items(
+        db, buying_group_id=group.id, include_untracked=True)
+    by_po = defaultdict(list)
+    remaining = {}
+    unknown = []
+    for i, row in enumerate(rows):
+        if row.issue:
+            unknown.append(_gobuyme_unknown(row))
+        else:
+            by_po[row.receipt_id.casefold()].append(i)
+            remaining[i] = row.quantity
+
+    # A PO can cover several products. Reserve applied quantities even if the
+    # shipment tracking changed or the order was manually linked without one.
+    conflicts = set()
+    backfills = []
+    for item, order, tracking in scanned:
+        ids = _receipt_ids_on_item(item)
+        if not ids:
+            continue
+        demand = item.quantity
+        for rid in sorted(ids):
+            indices = by_po[rid.casefold()]
+            candidates = [i for i in indices if remaining[i] and _gobuyme_product_rank(item, rows[i])]
+            if not candidates and len(indices) == 1:
+                candidates = indices
+            if len(candidates) != 1:
+                conflicts.update(indices)
+                continue
+            i = candidates[0]
+            used = min(remaining[i], demand)
+            if (ids == {rows[i].receipt_id} and used == item.quantity and rows[i].upc
+                    and not item.receipt_upc and _gobuyme_product_rank(item, rows[i])):
+                backfills.append((i, (item, order, tracking)))
+            remaining[i] -= used
+            demand -= used
+        if demand:
+            for rid in ids:
+                conflicts.update(by_po[rid.casefold()])
+
+    by_tracking, by_box = defaultdict(set), defaultdict(set)
+    available, receipts = {}, {}
+    for i, qty in remaining.items():
+        if i in conflicts:
+            unknown.append(_gobuyme_unknown(replace(rows[i], issue="Check previously applied PO quantities")))
+            continue
+        if not qty:
+            continue
+        row = replace(rows[i], quantity=qty)
+        receipt = _gobuyme_unknown(row)
+        receipts[i] = receipt
+        available[receipt_key(receipt)] = receipt
+        by_box[row.box_id].add(i)
+        for tn in row.tracking_numbers:
+            by_tracking[tn].add(i)
+
+    # A staged manual allocation takes precedence until its warehouse evidence changes.
+    prior = db.get(ReceivingReviewPending, group.id)
+    staged = []
+    if prior and (cache := db.get(ReceivingReceiptCache, group.id)) and cache.provider_identity == provider_identity(group):
+        staged = [m for m in prior.payload.get("matches", []) if m.get("manual_receipt")
+                  and all(available.get(receipt_key(r)) == r for r in manual_source_receipts(m))]
+    manual_items = {m["item_id"] for m in staged}
+    held = {receipt_key(r) for m in staged for r in manual_source_receipts(m)}
+    claimants = defaultdict(list)
+    for item, order, tracking in pending + scanned:
+        if item.id in manual_items or _is_zero_payout(item) or _receipt_ids_on_item(item):
+            continue
+        box = (item.submission_api_id or item.submission_id or "").strip()
+        candidates = by_box[box] if box else {
+            i for tn in tracking for i in by_tracking[gobuyme.normalize_tracking(tn)]}
+        ranked = [(rank, i) for i in candidates if (rank := _gobuyme_product_rank(item, rows[i]))]
+        if ranked:
+            best = max(rank for rank, _ in ranked)
+            choices = [i for rank, i in ranked if rank == best]
+            if len(choices) == 1:
+                claimants[choices[0]].append((item, order, tracking))
+
+    matches = []
+    for i, claim in backfills:
+        if i not in conflicts:
+            matches.extend(_gobuyme_matches(rows[i], [claim], claim[0].quantity))
+    for i, receipt in receipts.items():
+        qty = remaining[i]
+        row = rows[i]
+        if receipt_key(receipt) in held:
+            continue
+        claims = claimants[i]
+        demand = sum(item.quantity for item, _, _ in claims)
+        # Never choose between competing lines for a short delivery, or split
+        # an already-scanned item. Leave excess warehouse supply for manual review.
+        if demand != qty and not (len(claims) == 1 and demand > qty
+                                  and claims[0][0].status in _UNSCANNED_STATUSES):
+            unknown.append(receipt)
+            continue
+        matches.extend(_gobuyme_matches(row, claims, qty))
+
+    unmatched = _build_unmatched(pending, manual_items | {m.item_id for m in matches})
+    received = _received_match_count(matches)
+    payload = {
+        "buying_group_id": group.id, "buying_group_name": group_name,
+        "not_found_count": len(unmatched), "void_skipped_count": 0, "searched_trackings": trackings,
+        "raw_csv": json.dumps([_receipt_details(row) for row in rows], indent=2),
+        "csv_row_count": len(rows), "unmatched": unmatched, "unknown_receipts": unknown,
+        "matches": [match_to_dict(m) for m in matches], "_gobuyme_staged": staged,
+    }
+    return CheckReceivingResult(
+        group.id, group_name, session_payload=payload, matched_count=received,
+        not_found_count=len(unmatched), discrepancy_count=sum(m.amount_discrepancy for m in matches),
+        submitted_count=len(unscanned), matches=matches,
+        message=f"Checked GoBuyMe. {received} matched, {len(unknown)} warehouse lines to review, "
+                f"{len(unmatched)} local lines unmatched.",
     )
 
 

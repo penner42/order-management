@@ -61,7 +61,8 @@ def review_signatures(db, groups):
     rows = (
         db.query(Order.buying_group_id, Order.id, Order.store_order_number, Order.status,
                  Store.name, Item.id, Item.description, Item.quantity, Item.status, Item.upc,
-                 Item.price_sold, Item.reward, Item.submitted_at, Item.scanned_at, Item.receipt_id,
+                 Item.price_sold, Item.reward, Item.submitted_at, Item.submission_id, Item.submission_api_id,
+                 Item.scanned_at, Item.receipt_id,
                  Item.receipt_tracking_number, Item.receipt_upc, Item.receiving_return_id,
                  Shipment.id, Shipment.tracking_number, Shipment.notes)
         .select_from(Order).join(Store).join(Item, Item.order_id == Order.id)

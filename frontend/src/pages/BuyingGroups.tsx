@@ -76,6 +76,7 @@ function supportsTrackingSubmit(framework: string | null | undefined): boolean {
 function supportsCheckReceiving(framework: string | null | undefined): boolean {
   return (
     framework === 'parsefile' ||
+    framework === 'gobuyme' ||
     framework === 'buyinggroup' ||
     framework === 'bfmr' ||
     framework === 'usabg' ||
@@ -115,7 +116,7 @@ function canSubmitTrackings(g: BuyingGroup): boolean {
 function canCheckReceiving(g: BuyingGroup): boolean {
   if (!supportsCheckReceiving(g.api_framework)) return false
   if (supportsBuyingGroupBrowser(g)) return true
-  if (g.api_framework === 'bfmr') {
+  if (g.api_framework === 'bfmr' || g.api_framework === 'gobuyme') {
     return Boolean(g.api_username?.trim()) && Boolean(g.api_password?.trim())
   }
   return canSubmitTrackings(g)
@@ -648,7 +649,8 @@ export default function BuyingGroups({ groupsNeedingLogin, onBrowserStatusChange
                       </label>
                       {draft.api_framework === 'gobuyme' ? (
                         <p className="text-xs text-ink-muted">
-                          Tracking submission matches the item UPC to a GoBuyMe Tracker reservation.{' '}
+                          Receiving uses your email and password to check warehouse credits.
+                          Submitting tracking also requires an API key and a Tracker reservation.{' '}
                           <a href={GOBUYME_SIGN_IN_URL} target="_blank" rel="noreferrer" className="underline">
                             Open GoBuyMe sign-in
                           </a>

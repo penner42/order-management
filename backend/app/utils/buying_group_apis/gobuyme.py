@@ -58,7 +58,7 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _request(url, *, headers=None, body=None):
+def _request(url, *, headers=None, body=None, with_range=False):
     request = Request(
         url,
         headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json", **(headers or {})},
@@ -66,7 +66,8 @@ def _request(url, *, headers=None, body=None):
     )
     try:
         with build_opener(_NoRedirect()).open(request, timeout=20) as response:
-            return response.read().decode()
+            data = response.read().decode()
+            return (data, response.headers.get("Content-Range", "")) if with_range else data
     except HTTPError as exc:
         if exc.code == 429:
             raise RuntimeError("GoBuyMe rate limit reached. Try again later.") from None
